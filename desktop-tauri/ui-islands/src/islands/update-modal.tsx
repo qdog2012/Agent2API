@@ -178,7 +178,7 @@ function UpdateModal({ info, onGoUpdate, onClose }: UpdateModalProps) {
               </AlertTitle>
               <AlertDescription>
                 {reason}
-                {isSelfUpdate(info)
+                {isSelfUpdate(info) && info.updateSource !== 'github'
                   ? <div className='mt-1.5'>{t('在宿主机执行 docker compose pull && docker compose up -d 即可升级。')}</div>
                   : null}
               </AlertDescription>

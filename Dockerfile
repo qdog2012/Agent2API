@@ -100,7 +100,7 @@ RUN cd src-tauri \
 # ── 服务端更新包（CI 的 linux-server job 用它出 Release 资产）──────
 # 容器内「一键更新」下载的就是这个阶段导出的东西（见
 # desktop-tauri/src-tauri/server/src/server/core/update/selfupdate.rs）：
-# 根下两个条目 —— 可执行文件 + ui/ 目录，面板解包后原地替换。
+# 根下的可执行文件与 ui/ 目录由面板校验并保存到数据卷。
 #
 #   docker buildx build --platform linux/amd64 --target bundle \
 #     --output type=local,dest=out .
@@ -143,12 +143,9 @@ COPY licenses/ /app/licenses/
 # 鉴权：面板需要管理员（登录页注册或 env 预置）；未配置任何 API Key 时
 # /v1/* 处于 fail-closed（登录面板创建第一把后自动恢复）。
 # AGENT2API_CAPTCHA_ENABLED：登录页人机验证组件环境变量，默认为1开启，0为关闭。
-# AGENT2API_SELF_UPDATE：允许面板在容器内原地更新 —— 校验 sha256 后替换
-# /usr/local/bin 下的可执行文件与 /app/ui 下的界面文件，再让进程优雅退出、
-# 由 restart 策略拉起**同一个容器**（可写层保留，刚换上去的版本随之生效）。
-# 容器以 root 运行、可写层可写，这条路才成立；裸机 / systemd 部署不要设这个
-# 变量（那里退出进程等于把服务停掉，见 core/update/selfupdate.rs 的模块头）。
-# 想关掉容器内的更新入口（例如自行管理镜像版本），把它设成 0 即可。
+# AGENT2API_SELF_UPDATE：面板校验更新包后将程序和界面保存到 /data/container-updates，
+# 再由 restart 策略拉起服务。镜像入口选用数据卷中的较新版本，沿用数据卷重建时也生效。
+# 置 0 关闭面板更新并始终启动镜像内的版本。
 # TZ 是进程级时区（chrono::Local）：报表 / 请求日志的按天切分、账号预热、积分日报、
 # Key 用量与限速的日/周/月窗口、日志保留按天裁剪都跟随它。默认北京时间是给
 # 中国区部署用的；容器默认 UTC 会让 CST 00:00–08:00 的记录落到前一天，

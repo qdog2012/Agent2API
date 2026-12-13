@@ -395,7 +395,7 @@ impl UpdateManager {
 /// 更旧的位置，取太少会漏掉真正版本最高的那一版。
 pub(super) const RELEASE_LIST_PER_PAGE: u32 = 30;
 
-/// 官网的发布对象 → 内部形状（`build_check_result` 与容器内更新读它）。
+/// 发布对象 → 内部形状（`build_check_result` 与容器内更新读它）。
 ///
 /// 两个通道共用：正式通道拿到的是单个对象（`/releases/latest`），beta 通道是
 /// 列表里挑出来的一个元素 —— 字段口径按 Node 版逐条对齐，**只在这里出现一次**。
@@ -432,6 +432,8 @@ fn release_json(payload: &Value, repository: &str) -> Value {
                         };
                         let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
                         super::website::installer_url(url, repository, &raw_tag, name)
+                            && (GITHUB_UPDATE_REPO != Some(repository)
+                                || (asset["state"] == "uploaded" && super::integrity::asset_digest(asset).is_some()))
                     })
                     .cloned()
                     .collect(),
@@ -481,4 +483,38 @@ fn release_json(payload: &Value, repository: &str) -> Value {
         "serverBundle": bundle_asset.unwrap_or(Value::Null),
         "serverChecksums": bundle_checksums.unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_container_release_requires_metadata_for_the_correct_bundle() {
+        let repository = "qdog2012/Agent2API";
+        let tag = "v3.7.0";
+        let name = "agent2api-server-linux-amd64.tar.gz";
+        let url = format!("https://github.com/{repository}/releases/download/{tag}/{name}");
+        let mut payload = json!({
+            "tag_name": tag,
+            "assets": [{
+                "name": name,
+                "browser_download_url": url,
+                "state": "uploaded",
+                "size": 1024,
+            }],
+        });
+        let incomplete = release_json(&payload, repository);
+        assert_eq!(incomplete["assetProbe"]["filteredBySource"], true);
+        assert_eq!(incomplete["serverBundle"], Value::Null);
+
+        payload["assets"][0]["digest"] = json!(format!("sha256:{}", "0123456789abcdef".repeat(4)));
+        let complete = release_json(&payload, repository);
+        assert_eq!(complete["assetProbe"]["filteredBySource"], false);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(complete["serverBundle"]["url"], url);
+        } else {
+            assert_eq!(complete["serverBundle"], Value::Null);
+        }
+    }
 }

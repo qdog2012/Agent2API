@@ -231,11 +231,13 @@ glibc allocator tuning such as `MALLOC_ARENA_MAX=2` only matters for builds **wi
 
 ### In-container updates (optional)
 
-The panel's Software update page can download and apply updates inside the container. It obtains `agent2api-server-linux-<arch>.tar.gz` from the official website, verifies the SHA-256 published there, replaces the executable and `ui/`, then exits gracefully so the restart policy brings the same container back up. This is controlled by `AGENT2API_SELF_UPDATE` (`1` in the Dockerfile); set it to `0` for manual upgrades only.
+The panel’s Software Update page gets the Linux server bundle for your architecture from [this repository’s GitHub Releases](https://github.com/qdog2012/Agent2API/releases). Select **Download and update**, then **Install and restart**. The server verifies the published size and SHA-256 digest and saves the executable and web UI together in `/data/container-updates`. The process exits gracefully and the Docker restart policy starts the container again.
 
-The same `agent2api-server-linux-<arch>.tar.gz` is also the installer package for the [Linux server](#linux-systemd): its `agent2api-server` and `ui/` entries are exactly what the update chain reads by name, and it additionally ships `install.sh` / `agent2api.service` / `agent2api.env.example`. The update chain only reads the first two (the rest are discarded — see `selfupdate::extract_bundle`), so one artifact serves both purposes: unpack and replace inside a container, unpack and run `install.sh` on a bare-metal host.
+To enable persistent updates, recreate the container once with an image that supports them and reuse your existing `./data:/data` mount or named volume. On subsequent starts and recreations, the container runs whichever version is newer, the one installed on the volume or the one in the image. The volume must allow writes and execution.
 
-Be aware of the trade-off: after an in-container update the image tag and the version actually running **drift apart** (`docker inspect` still reports the old tag), and `docker compose pull && up -d` rebuilds the container back to the version baked into the image. If you want pinned versions, leave this entry point off.
+Container updates use the `agent2api-server` and `ui/` entries in the Linux bundle. The installer package of the same name also supports [Linux server](#linux-systemd) installation with `install.sh`.
+
+The Software Update page displays the running version. To always run the image version and disable online updates, set `AGENT2API_SELF_UPDATE=0` and recreate the container.
 
 ## Verification and client setup
 

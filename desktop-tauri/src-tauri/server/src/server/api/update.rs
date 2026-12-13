@@ -13,7 +13,7 @@
 //!
 //! ── 容器内更新（Linux headless / Docker 专有）───────────────
 //!   POST /api/update/systemd               systemd 一键下载、校验、安装并重启 { version }
-//!   POST /api/update/install               校验并应用已下载的更新包（替换二进制与 ui）
+//!   POST /api/update/install               校验已下载的更新包并保存程序与界面到数据卷
 //!   POST /api/update/restart               重启进程（容器由 restart 策略拉起）
 //! 两条都要求 `AGENT2API_SELF_UPDATE=1`，否则 400；机制见 `core::update::selfupdate`。
 //! `check` 的 `current` 缺省（网页端不传）时用服务端自己的版本号 —— 桌面壳一定
@@ -275,12 +275,9 @@ async fn dispatch(
     // ── 容器内更新（Linux headless / Docker）────────────────────
     // 两条都不接受请求体：装什么、重启谁，全部由服务端自己决定
     // （更新包按固定名从下载目录取，路径不从请求里进 —— 见 core::update::mod）。
-    // 界面目录取自 ServerState（headless 入口 set_ui_dir 装进去的），
-    // 桌面包没有它（None）—— 桌面形态本来也不会走到这两条。
 
     if method == Method::POST && full_path == "/api/update/install" {
-        let ui_dir = state.ui_dir().map(|path| path.as_path());
-        return match state.update().install_downloaded(ui_dir).await {
+        return match state.update().install_downloaded().await {
             Ok(data) => ok_json(data),
             Err(error) => update_error(error),
         };

@@ -24,19 +24,27 @@ pub fn parse_digest(value: &str) -> Option<String> {
         .then(|| hash.to_ascii_lowercase())
 }
 
+pub(super) fn asset_digest(asset: &Value) -> Option<(String, u64)> {
+    let size = asset.get("size")?.as_u64()?;
+    if size == 0 || size > super::MAX_INSTALLER_BYTES { return None; }
+    let hash = parse_digest(asset.get("digest")?.as_str()?)?;
+    Some((hash, size))
+}
+
 pub fn remember_website_release(payload: &Value, repository: &str) {
+    let github = super::GITHUB_UPDATE_REPO == Some(repository);
+    if github && payload["draft"] != false { return; }
     let Some(tag) = payload.get("tag_name").and_then(Value::as_str) else { return; };
     let Some(assets) = payload.get("assets").and_then(Value::as_array) else { return; };
     let now = logging::now_ms();
     if let Ok(mut cache) = digests().lock() {
         cache.retain(|_, digest| digest.until > now);
         for asset in assets {
+            if github && asset["state"] != "uploaded" { continue; }
             let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else { continue; };
             let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
             if !website::installer_url(url, repository, tag, name) { continue; }
-            let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
-            if size == 0 || size > super::MAX_INSTALLER_BYTES { continue; }
-            let Some(hash) = asset.get("digest").and_then(Value::as_str).and_then(parse_digest) else { continue; };
+            let Some((hash, size)) = asset_digest(asset) else { continue; };
             cache.insert(url.to_string(), TrustedDigest { value: hash, size, until: now + 30 * 60_000 });
         }
     }
@@ -50,6 +58,20 @@ fn cached(value: &str) -> Option<(String, u64)> {
 }
 
 pub async fn trusted_digest(value: &str) -> Option<(String, u64)> {
+    if let Some((tag, _)) = website::github_server_bundle(value) {
+        if let Some(digest) = cached(value) { return Some(digest); }
+        let repository = super::GITHUB_UPDATE_REPO?;
+        let endpoint = format!("{}/tags/{tag}", super::app_releases_api(repository));
+        let response = website::fetch_json(&endpoint, 15_000).await.ok()?;
+        if !response.status.is_success()
+            || response.value["tag_name"].as_str() != Some(tag.as_str())
+            || response.value["draft"] != false
+        {
+            return None;
+        }
+        remember_website_release(&response.value, repository);
+        return cached(value);
+    }
     if !website::download_url(value) { return None; }
     if let Some(digest) = cached(value) { return Some(digest); }
     let url = url::Url::parse(value).ok()?;
@@ -112,5 +134,36 @@ mod tests {
         assert_eq!(plan["urls"], json!([url]));
         assert_eq!(plan["sha256"], json!(hex_hash));
         assert_eq!(plan["size"], json!(1024_u64));
+    }
+
+    #[tokio::test]
+    async fn github_bundle_uses_the_published_asset_digest() {
+        let repository = "qdog2012/Agent2API";
+        let tag = "v3.7.0-beta.31";
+        let name = "agent2api-server-linux-arm64.tar.gz";
+        let url = format!("https://github.com/{repository}/releases/download/{tag}/{name}");
+        let hash = "0123456789abcdef".repeat(4);
+        let mut release = json!({
+            "draft": true,
+            "tag_name": tag,
+            "assets": [{
+                "name": name,
+                "browser_download_url": url,
+                "state": "uploaded",
+                "digest": format!("sha256:{hash}"),
+                "size": 512,
+            }],
+        });
+
+        remember_website_release(&release, repository);
+        assert_eq!(cached(&url), None);
+        release["draft"] = json!(false);
+        release["assets"][0]["state"] = json!("starter");
+        remember_website_release(&release, repository);
+        assert_eq!(cached(&url), None);
+        release["assets"][0]["state"] = json!("uploaded");
+        remember_website_release(&release, repository);
+        assert_eq!(trusted_digest(&url).await, Some((hash, 512)));
+        assert!(download_plan(&url).await.is_err());
     }
 }

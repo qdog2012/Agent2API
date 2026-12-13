@@ -973,11 +973,15 @@ async function syncFromCache(): Promise<void> {
  * 已就绪」两种状态下的显隐 —— 那时即便 info 变了也得让用户能取消或安装（旧实现靠
  * 「不重铺 toggleActions」实现同一效果，这里写成显式条件）。
  */
+function opensGitHubReleasePage(info: UpdateInfo | null): boolean {
+  return info?.updateSource === 'github' && (!isSelfUpdate(info) || !downloadAsset(info)?.url)
+}
+
 async function downloadOrCancel(): Promise<void> {
   if (busy) return
   const current = getSnapshot()
   if (serviceTaskActive(serviceUpdateTask(current.info))) return
-  if (isManualUpdate(current.info) || current.info?.updateSource === 'github') {
+  if (isManualUpdate(current.info)) {
     const url = downloadAsset(current.info)?.url || updatePageUrl(current.info?.pageUrl)
     if (url) await openExternal(url)
     return
@@ -1029,6 +1033,11 @@ async function downloadOrCancel(): Promise<void> {
     } catch (error) {
       toast(t('取消失败：{error}', { error: errorMessage(error) }), 'err')
     }
+    return
+  }
+
+  if (opensGitHubReleasePage(current.info)) {
+    await openExternal(updatePageUrl(current.info?.pageUrl))
     return
   }
 
@@ -1176,7 +1185,8 @@ function downloadButton(snap: Snapshot): { label: string; disabled: boolean; kin
   if (snap.info?.pendingRestart === true && snap.phase === 'idle') {
     return { label: t('立即重启'), disabled: snap.actionBusy, kind: 'primary' }
   }
-  if (snap.info?.updateSource === 'github' && snap.info.hasUpdate === true) {
+  if (snap.info?.hasUpdate === true && opensGitHubReleasePage(snap.info)
+    && snap.phase !== 'downloading' && snap.phase !== 'ready') {
     return { label: t('查看发布页'), disabled: snap.actionBusy, kind: 'manual' }
   }
   // 有更新且真的有可下载资产时才给出按钮：桌面看 asset（安装器），
@@ -1260,7 +1270,7 @@ function UpdatePanel() {
     : snap.info?.updateCapability?.deployment === 'systemd'
       ? t('systemd 一键更新从官网获取并核验更新包，再由受限升级程序备份替换、重启并确认版本。服务运行账号、账号数据与配置均保持不变。')
       : isManualUpdate(snap.info) ? manualUpdateReason(snap.info) : selfUpdate
-        ? t('容器内更新从官网获取更新包，校验后替换程序与界面并重启服务。账号与配置保留；Compose 镜像标签不变，重建容器时仍使用镜像中的版本。')
+        ? t('在线更新会校验更新包，把程序和界面保存到数据卷。重建容器时继续挂载同一数据卷，服务会运行较新的版本。')
         : t('软件与插件仅通过 Agent2API 官网检查和下载，安装前校验更新包。出网代理在「更新设置」中配置；指定代理失效时不会自动改走直连。')
 
   const isWarning = !snap.stateError && !serviceActive && snap.phase === 'idle' && Boolean(snap.stateText) && (

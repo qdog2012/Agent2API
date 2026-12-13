@@ -36,8 +36,7 @@
 //!                               htpasswd -nBC 10 user 的输出整行可粘）
 //!   AGENT2API_ALLOW_NO_KEY      置 `1` 关闭全部闸门（未配 Key 也放行，纯内网用）
 //!   AGENT2API_CAPTCHA_ENABLED   登录页人机验证组件环境变量，默认为1开启，0为关闭
-//!   AGENT2API_SELF_UPDATE       置 `1` 允许面板在容器内原地更新（Dockerfile 默认设好；
-//!                               换文件后进程退出、由容器 restart 策略拉起）
+//!   AGENT2API_SELF_UPDATE       置 `1` 允许面板更新并从数据卷加载新版（Dockerfile 默认开启）
 //!   AGENT2API_VERBOSE           置 `1` 打开 debug 级日志（与桌面一致）
 //!   AGENT2API_IMAGE_CACHE_MB    生成图片的内存下载缓存上限（MiB，默认 128，
 //!                               范围 8~4096；非法/越界回落默认）。写坏只回落、
@@ -182,6 +181,9 @@ fn main() -> ExitCode {
         logging::init_file_sink();
         return run_as_windows_service();
     }
+
+    #[cfg(target_os = "linux")]
+    agent2api_server::server::core::update::container::launch_installed();
 
     let launch = match parse_launch() {
         Ok(launch) => launch,

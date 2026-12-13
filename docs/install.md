@@ -243,11 +243,13 @@ compose 用户在服务里加一行 `mem_limit: 1g`（`docker-compose.yml` 里�
 
 ### 容器内更新（可选）
 
-面板的「软件更新」页在容器里能直接「下载并更新」：从官网获取 `agent2api-server-linux-<arch>.tar.gz`，核对官网发布的 SHA-256 校验值后替换可执行文件与 `ui/`，再让进程优雅退出，由 `restart` 策略拉起同一个容器。由 `AGENT2API_SELF_UPDATE` 控制（Dockerfile 默认 `1`），置 `0` 则只走手动升级。
+面板的「软件更新」页从 [本仓库 GitHub Releases](https://github.com/qdog2012/Agent2API/releases) 获取对应架构的 Linux 服务端包。点击「下载并更新」，下载完成后点击「安装并重启」。程序会校验发布记录中的大小和 SHA-256，把新版主程序与 Web 文件一并保存到 `/data/container-updates`。进程优雅退出后，Docker 的 `restart` 策略会重新拉起容器。
 
-同一个 `agent2api-server-linux-<arch>.tar.gz` 也是 [Linux 服务端](#linuxsystemd) 的安装包：包内的 `agent2api-server` 与 `ui/` 是这条更新链按名取的条目，另外还带着 `install.sh` / `agent2api.service` / `agent2api.env.example`。容器更新链只认前两个条目（其余读完即丢，见 `selfupdate::extract_bundle`），所以一份产物同时服务两种用途 —— 容器里解包替换，裸机上解包跑 `install.sh`。
+首次使用时，用包含持久更新功能的镜像重建一次容器，继续使用原有的 `./data:/data` 或同一个命名卷。此后即使用同一旧镜像重建，启动时也会在数据卷里的已安装版本与镜像版之间选择较新的版本。数据卷需要允许写入和执行。
 
-代价要清楚：更新后容器标签与**实际运行的版本会漂移**（`docker inspect` 显示的仍是旧 tag），执行 `docker compose pull && up -d` 重建容器会回到镜像里的版本。想固定版本就别开这个入口。
+Linux 更新包中的 `agent2api-server` 和 `ui/` 用于容器内更新。含 `install.sh` 的同名安装包也可用于 [Linux 服务端](#linuxsystemd) 部署。
+
+软件更新页显示实际运行的版本。要始终运行镜像内的版本，可设置 `AGENT2API_SELF_UPDATE=0` 并重建容器，面板在线更新也会关闭。
 
 ## 验证与客户端接入
 

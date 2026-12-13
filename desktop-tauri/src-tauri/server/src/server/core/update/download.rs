@@ -46,13 +46,38 @@ impl UpdateManager {
     }
 
     pub(super) fn start_download_inner(&self, url: &str, name: &str, systemd: bool) -> Result<Value, UpdateError> {
+        let _install = self.install_lock.try_lock()
+            .map_err(|_| UpdateError::with_status(409, "已有更新操作正在进行"))?;
+        if self.lock().pending_restart {
+            return Err(UpdateError::with_status(409, "更新已应用，请先重启服务"));
+        }
         if !systemd && self.lock().service_update_active {
             return Err(UpdateError::with_status(409, "服务端一键更新正在进行，不能另起下载"));
         }
         if let Some(task) = self.lock().task.clone().filter(|task| task.active) {
             return Ok(task.to_json());
         }
-        let target = assert_downloadable(url)?;
+        let target = if let Some((tag, bundle)) = website::github_server_bundle(url) {
+            if systemd || !super::selfupdate::supported()
+                || super::selfupdate::bundle_name().as_deref() != Some(bundle.as_str())
+                || (!name.is_empty() && name != bundle)
+            {
+                return Err(UpdateError::with_status(400, "更新包与当前容器不匹配"));
+            }
+            let selected = self.lock().latest.as_ref().is_some_and(|release| {
+                release["serverBundle"]["url"].as_str() == Some(url)
+                    && release["tag"].as_str().is_some_and(|version| {
+                        super::compare_versions(&tag, version) == Some(0)
+                            && super::compare_versions(version, super::CURRENT_VERSION) == Some(1)
+                    })
+            });
+            if !selected {
+                return Err(UpdateError::with_status(400, "请先检查当前容器的可用更新"));
+            }
+            url::Url::parse(url).map_err(|_| UpdateError::with_status(400, "下载地址不是合法 URL"))?
+        } else {
+            assert_downloadable(url)?
+        };
         let fallback = target
             .path_segments()
             .and_then(|mut parts| parts.next_back())
@@ -159,7 +184,7 @@ impl UpdateManager {
         cancel: &Arc<AtomicBool>,
     ) -> Result<u64, UpdateError> {
         let expected = integrity::trusted_digest(target.as_str()).await
-            .ok_or_else(|| UpdateError::new("未取得官网安装包校验值，已拒绝下载，请重新检查更新"))?;
+            .ok_or_else(|| UpdateError::new("未取得更新包校验值，已拒绝下载，请重新检查更新"))?;
         let headers = vec![
             ("User-Agent".to_string(), USER_AGENT.to_string()),
             ("Accept".to_string(), "application/octet-stream".to_string()),
@@ -170,11 +195,11 @@ impl UpdateManager {
             task.received = 0;
             task.total = 0;
         }
-        let response = website::request(target.as_str(), &headers, None).await?;
+        let response = website::request_update_download(target.as_str(), &headers).await?;
         if response.status().as_u16() != 200 {
-            return Err(UpdateError::new(format!("下载失败：官网返回 HTTP {}", response.status().as_u16())));
+            return Err(UpdateError::new(format!("下载失败：更新源返回 HTTP {}", response.status().as_u16())));
         }
-        logging::log("[Update]", &format!("开始下载 {}（Agent2API 官网）", path.file_name().unwrap_or_default().to_string_lossy()));
+        logging::log("[Update]", &format!("开始下载 {}", path.file_name().unwrap_or_default().to_string_lossy()));
         self.write_response(response, path, &expected, cancel).await
     }
 
@@ -250,5 +275,56 @@ async fn wait_cancel(flag: &Arc<AtomicBool>) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn container_update_checks_archive_before_extracting_program_and_ui() {
+        let archive = {
+            let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gzip);
+            for (name, contents) in [("agent2api-server", b"new server".as_slice()), ("ui/index.html", b"new UI".as_slice())] {
+                let mut header = tar::Header::new_ustar();
+                header.set_size(contents.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, name, Cursor::new(contents)).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+        let expected = (format!("{:x}", Sha256::digest(&archive)), archive.len() as u64);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/bundle", axum::routing::get(move || async move { archive }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+
+        let work = tempfile::tempdir().unwrap();
+        let program = work.path().join("agent2api-server");
+        let ui = work.path().join("ui");
+        let downloaded = work.path().join("download.tar.gz");
+        std::fs::create_dir(&ui).unwrap();
+        let updates = UpdateManager::new(work.path().to_owned());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let corrupted = ("0".repeat(64), expected.1);
+        let invalid = http.get(&url).send().await.unwrap();
+        assert!(updates.write_response(invalid, &downloaded, &corrupted, &cancel).await.is_err());
+        assert!(!program.exists());
+        assert!(!ui.join("index.html").exists());
+
+        let valid = http.get(&url).send().await.unwrap();
+        assert_eq!(updates.write_response(valid, &downloaded, &expected, &cancel).await.unwrap(), expected.1);
+        server.abort();
+        let _ = server.await;
+        let extracted = super::super::selfupdate::extract_bundle(&downloaded, work.path(), Some(&ui)).unwrap();
+        assert!(extracted.binary);
+        assert_eq!(std::fs::read(&program).unwrap(), b"new server");
+        assert_eq!(std::fs::read(ui.join("index.html")).unwrap(), b"new UI");
     }
 }

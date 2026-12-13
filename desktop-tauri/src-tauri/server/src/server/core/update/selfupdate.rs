@@ -1,34 +1,19 @@
-//! 容器内自更新：原地替换可执行文件与 `ui/` 目录，重启进程后生效。
+//! 容器在线更新的开关、归档解析与重启钩子。
 //!
-//! ── 为什么是「换文件 + 退出进程」，而不是调 Docker API ──────────
-//! 挂 `docker.sock` 等于把宿主机 root 交给一个面向上网的网页面板；这条
-//! 路（照 sub2api 的做法）不改容器配置：可写层里的文件由本进程自己替换，
-//! 替换完让进程**优雅退出** —— Docker 的 `restart: unless-stopped` 会把
-//! **同一个容器**再拉起来（可写层保留），新版本随之生效。容器以 root 运行，
-//! 可执行文件（`/usr/local/bin`）与界面目录（`/app/ui`）都可写。
-//!
-//! ── 代价：镜像标签与实际运行的版本会漂移 ──────────────────────
-//! 面板更新过之后，`docker inspect` / compose 里记的仍是旧 tag，实际跑的是
-//! 换上去的新版本；一旦 `docker compose pull && up -d`（重建容器），又回到
-//! 镜像里的版本。这是「不碰 Docker 就能更新」的必然代价，文档里如实写明，
-//! 面板上更新完成后也会提示。
-//!
-//! ── 开关：只认环境变量 ────────────────────────────────────────
-//! `AGENT2API_SELF_UPDATE=1`（Dockerfile 里默认设好），仅容器启用直接替换。
-//! systemd 走独立受限升级程序（systemd 模块），桌面端走平台安装器。
-//! 未受监管的前台进程不提供“退出即重启”，避免退出后服务无人拉起。
+//! 安装逻辑把经过校验的程序与界面存入数据卷（见 container 模块）。
+//! 安装后进程优雅退出，由 Docker 的重启策略拉起。
+//! systemd 走独立升级程序，桌面端走平台安装器。
 //!
 //! ── 安全边界 ──────────────────────────────────────────────────
-//! 三步都不能省：① 下载地址过 `assert_downloadable` 的域名白名单（在下载
-//! 那一步就做了）；② **必须**校验 `.sha256`（发布时由 CI 生成，取不到就
-//! 拒绝安装，不降级为「无校验替换」）；③ 解包只接受点名条目
+//! 下载渠道校验发布仓库、资源路径及跳转目标。下载和安装均校验发布记录中的
+//! SHA-256。解包只接受点名条目
 //! （`agent2api-server` 与 `ui/` 前缀），路径穿越一律拒绝、总量封顶。
 //!
 //! ── 归档格式（CI 按此打包，改名要三方一起改）──────────────────
 //! `agent2api-server-linux-<arch>.tar.gz`，根下两个条目：
 //!   · `agent2api-server`   可执行文件
 //!   · `ui/**`              管理界面静态目录
-//! 上位机侧的打包见 `.github/workflows/build.yml` 的 `linux-server` job。
+//! 本仓库使用 `scripts/package-linux-update.sh` 打包。
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,12 +22,10 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::server::logging;
-
 use super::version::{UpdateError, MAX_INSTALLER_BYTES};
 
 /// 归档里的可执行文件条目名（与 CI 打包逐字一致）
-const BINARY_ENTRY: &str = "agent2api-server";
+pub(super) const BINARY_ENTRY: &str = "agent2api-server";
 /// 界面目录的条目前缀（含斜杠：只认 `ui/` 下的东西）
 const UI_PREFIX: &str = "ui/";
 /// 解包总量上限：包本身已有 600MB 下载上限，这里再封一道，防解压炸弹
@@ -59,7 +42,7 @@ pub fn enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// 本部署是否可用容器内更新：Linux + 开关打开 + 架构有对应的包名。
+/// 本部署是否可用容器内更新。
 pub fn supported() -> bool {
     cfg!(target_os = "linux") && !super::desktop_shell() && enabled() && bundle_name().is_some()
         && crate::server::core::system_info::in_container()
@@ -75,15 +58,6 @@ pub fn current_exe_path() -> Result<PathBuf, UpdateError> {
     let exe = std::env::current_exe()
         .map_err(|error| UpdateError::new(format!("无法定位当前可执行文件：{error}")))?;
     Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
-}
-
-/// 安装失败恢复用的临时备份路径：同目录、加 `.backup` 后缀，安装成功即清理。
-fn backup_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|value| value.to_string_lossy().to_string())
-        .unwrap_or_else(|| "agent2api".to_string());
-    target.with_file_name(format!("{name}.backup"))
 }
 
 // ─── 校验和 ─────────────────────────────────────────────────
@@ -377,162 +351,6 @@ fn set_mode(path: &Path, mode: u32) {
     {
         let _ = (path, mode);
     }
-}
-
-// ─── 文件替换 ───────────────────────────────────────────────
-
-/// 删除文件或目录（不存在、失败都不报错 —— 调用点都是「尽力清掉」）。
-fn remove_path(path: &Path) {
-    if path.is_dir() {
-        let _ = std::fs::remove_dir_all(path);
-    } else {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// 同目录原子替换（文件）：`target` → `backup`，`staged` → `target`。
-///
-/// 暂存文件必须与目标**同目录**（同一文件系统），`rename` 才是原子的；
-/// 第二步失败时把备份还原回去，不留半套。
-///
-/// 文件走 rename 是安全的：overlayfs 上改名的下层文件会先 copy-up 到可写层，
-/// 实测（`/usr/local/bin/agent2api-server`）可行。**目录不能这么干** —— 见
-/// [`replace_dir`]。
-fn replace_file(target: &Path, staged: &Path, backup: &Path) -> Result<(), UpdateError> {
-    remove_path(backup);
-    std::fs::rename(target, backup).map_err(|error| {
-        UpdateError::new(format!("备份现行文件失败（{}）：{error}", target.display()))
-    })?;
-    if let Err(error) = std::fs::rename(staged, target) {
-        let _ = std::fs::rename(backup, target);
-        return Err(UpdateError::new(format!("替换失败（已还原）：{error}")));
-    }
-    Ok(())
-}
-
-/// 目录替换：先把现行目录**复制**成备份，再删掉它、把暂存目录改名进来。
-///
-/// ── 为什么不是 `rename(现行目录 → 备份)` ─────────────────────
-/// 目录还留在**镜像层**（下层）时，overlayfs 的 rename 会报
-/// `EXDEV: Invalid cross-device link` —— 实测 Docker Desktop 上 `/app/ui`
-/// 就是这种目录（第一次跑通下载、走到换目录这一步才暴露）。
-/// 所以目录一律走「复制备份 → 删除原件 → 改名进来」：
-///   · 删除走 whiteout，是 overlayfs 明确支持的路径；
-///   · 改名只发生在可写层内部（暂存目录与备份都是我们刚创建的）。
-fn replace_dir(target: &Path, staged: &Path, backup: &Path) -> Result<(), UpdateError> {
-    remove_path(backup);
-    copy_dir_all(target, backup).map_err(|error| {
-        UpdateError::new(format!("备份目录失败（{}）：{error}", target.display()))
-    })?;
-    remove_path(target);
-    if let Err(error) = std::fs::rename(staged, target) {
-        // 还原：备份就在可写层里，直接改名回去
-        let _ = std::fs::rename(backup, target);
-        return Err(UpdateError::new(format!("替换目录失败（已还原）：{error}")));
-    }
-    Ok(())
-}
-
-/// 递归复制目录（std 没有现成的）。只处理普通文件与目录 ——
-/// `ui/` 里没有符号链接，CI 打的包里也是普通条目。
-fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let destination = to.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_all(&entry.path(), &destination)?;
-        } else if file_type.is_file() {
-            std::fs::copy(entry.path(), &destination)?;
-        }
-    }
-    Ok(())
-}
-
-/// 安装结果（界面目录有没有一起换掉）。
-pub struct ApplyOutcome {
-    pub ui_updated: bool,
-}
-
-/// 应用更新包：解包 → 替换二进制 → 替换 `ui/` 目录。
-///
-/// 顺序有意固定：先换二进制（这一步失败则什么都没动），再换界面 ——
-/// 界面替换失败会把二进制也还原，保证「要么整包生效，要么整包不动」。
-/// `ui_dir` 为 None（纯 API 部署没有界面目录）时只换二进制。
-pub fn apply(
-    archive: &Path,
-    exe: &Path,
-    ui_dir: Option<&Path>,
-) -> Result<ApplyOutcome, UpdateError> {
-    let parent = exe
-        .parent()
-        .ok_or_else(|| UpdateError::new("无法定位可执行文件所在目录"))?;
-    let id = format!("{}-{}", std::process::id(), logging::now_ms());
-    let bin_stage = parent.join(format!(".a2a-update-{id}"));
-    // 界面的暂存目录必须与界面目录同父（rename 要同文件系统）
-    let ui_stage = match ui_dir {
-        Some(dir) if dir.is_dir() => match dir.parent() {
-            Some(parent) => Some(parent.join(format!(".a2a-ui-{id}"))),
-            None => None,
-        },
-        _ => None,
-    };
-
-    // 暂存目录先建出来：只读根文件系统 / 权限不足在这里就报错，
-    // 而不是替换到一半才发现写不进去
-    std::fs::create_dir_all(&bin_stage).map_err(|error| {
-        UpdateError::new(format!(
-            "无法在 {} 下创建暂存目录（容器根文件系统可能只读）：{error}",
-            parent.display()
-        ))
-    })?;
-    if let Some(stage) = &ui_stage {
-        if let Err(error) = std::fs::create_dir_all(stage) {
-            let _ = std::fs::remove_dir_all(&bin_stage);
-            return Err(UpdateError::new(format!("无法创建界面暂存目录：{error}")));
-        }
-    }
-
-    let outcome = (|| {
-        let extracted = extract_bundle(archive, &bin_stage, ui_stage.as_deref())?;
-        if !extracted.binary {
-            return Err(UpdateError::new("更新包里没有 agent2api-server，已放弃安装"));
-        }
-        let staged_bin = bin_stage.join(BINARY_ENTRY);
-        set_mode(&staged_bin, 0o755);
-
-        replace_file(exe, &staged_bin, &backup_path(exe))?;
-
-        let mut ui_updated = false;
-        if let (Some(dir), Some(stage)) = (ui_dir, ui_stage.as_deref()) {
-            if dir.is_dir() {
-                if let Err(error) = replace_dir(dir, stage, &backup_path(dir)) {
-                    // 整单失败：二进制也还原，不留「新版程序 + 旧版界面」的半套
-                    if let Err(restore_error) = std::fs::rename(backup_path(exe), exe) {
-                        return Err(UpdateError::new(format!(
-                            "{}；恢复现行程序失败：{restore_error}", error.message
-                        )));
-                    }
-                    return Err(error);
-                }
-                ui_updated = true;
-            }
-        }
-        remove_path(&backup_path(exe));
-        if ui_updated {
-            if let Some(dir) = ui_dir {
-                remove_path(&backup_path(dir));
-            }
-        }
-        Ok(ApplyOutcome { ui_updated })
-    })();
-
-    let _ = std::fs::remove_dir_all(&bin_stage);
-    if let Some(stage) = &ui_stage {
-        let _ = std::fs::remove_dir_all(stage);
-    }
-    outcome
 }
 
 // ─── 重启 ───────────────────────────────────────────────────

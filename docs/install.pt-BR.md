@@ -231,11 +231,13 @@ Ajustes de alocador glibc como `MALLOC_ARENA_MAX=2` só fazem sentido em builds 
 
 ### Atualização dentro do contêiner (opcional)
 
-A página Atualização de software pode aplicar atualizações dentro do contêiner. Ela baixa `agent2api-server-linux-<arch>.tar.gz` do site oficial, verifica o SHA-256 publicado no site, substitui o executável e `ui/` e encerra o processo de forma segura. A política de restart inicia novamente o mesmo contêiner. O recurso é controlado por `AGENT2API_SELF_UPDATE` (`1` no Dockerfile); use `0` para atualizar apenas manualmente.
+A página Atualização de software obtém o pacote do servidor Linux para a arquitetura do contêiner nos [GitHub Releases deste repositório](https://github.com/qdog2012/Agent2API/releases). Selecione **Baixar e atualizar** e, ao concluir o download, **Instalar e reiniciar**. O servidor verifica o tamanho e o SHA-256 publicados e salva o executável e a interface web juntos em `/data/container-updates`. O processo é encerrado normalmente e a política de reinício do Docker inicia o contêiner novamente.
 
-O mesmo `agent2api-server-linux-<arch>.tar.gz` também é o pacote de instalação do [servidor Linux](#linux-systemd): os itens `agent2api-server` e `ui/` são exatamente o que a cadeia de atualização lê pelo nome, e ele ainda traz `install.sh` / `agent2api.service` / `agent2api.env.example`. A cadeia de atualização lê apenas os dois primeiros (o resto é descartado — veja `selfupdate::extract_bundle`), então um artefato serve aos dois propósitos: extrair e substituir dentro do contêiner, extrair e rodar `install.sh` em máquina física.
+Para ativar a persistência das atualizações, recrie o contêiner uma vez com uma imagem compatível e reutilize a montagem `./data:/data` existente ou o mesmo volume nomeado. Ao iniciar ou recriar o contêiner, ele usa a versão mais recente entre a instalada no volume e a incluída na imagem. O volume precisa permitir gravação e execução.
 
-Atenção ao custo: depois de uma atualização interna, a tag da imagem e a versão realmente em execução **divergem** (`docker inspect` continua mostrando a tag antiga), e `docker compose pull && up -d` recria o contêiner na versão embutida na imagem. Se você quer versões fixas, deixe esse caminho desativado.
+A atualização do contêiner usa os itens `agent2api-server` e `ui/` do pacote Linux. O instalador de mesmo nome que contém `install.sh` também pode ser usado para instalar o [servidor Linux](#linux-systemd).
+
+A página Atualização de software exibe a versão em execução. Para sempre executar a versão da imagem e desativar as atualizações online, defina `AGENT2API_SELF_UPDATE=0` e recrie o contêiner.
 
 ## Verificação e conexão do cliente
 

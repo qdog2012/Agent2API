@@ -107,8 +107,46 @@ pub fn github_release_api_url(value: &str) -> bool {
                 == Some(super::check::RELEASE_LIST_PER_PAGE)
         }),
         Some("/latest") => url.query().is_none(),
-        _ => false,
+        Some(path) => path.strip_prefix("/tags/").is_some_and(valid_release_tag)
+            && url.query().is_none(),
+        None => false,
     }
+}
+
+fn valid_release_tag(tag: &str) -> bool {
+    tag.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+        && super::version::compare_versions(tag, tag) == Some(0)
+}
+
+/// GitHub only supplies this fork's Linux container bundles.
+pub(super) fn github_server_bundle(value: &str) -> Option<(String, String)> {
+    let repository = super::GITHUB_UPDATE_REPO?;
+    let url = url::Url::parse(value).ok()?;
+    if url.origin().ascii_serialization() != "https://github.com"
+        || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return None;
+    }
+    let (tag, name) = url.path().strip_prefix(&format!("/{repository}/releases/download/"))?.split_once('/')?;
+    if !valid_release_tag(tag)
+        || !matches!(name, "agent2api-server-linux-amd64.tar.gz" | "agent2api-server-linux-arm64.tar.gz")
+    {
+        return None;
+    }
+    Some((tag.to_owned(), name.to_owned()))
+}
+
+fn github_release_asset_redirect(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.origin().ascii_serialization() == "https://release-assets.githubusercontent.com"
+            && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+            && url.query().is_some()
+            && matches!(url.path_segments().into_iter().flatten().collect::<Vec<_>>().as_slice(),
+                ["github-production-release-asset", repository_id, asset]
+                    if !repository_id.is_empty() && repository_id.bytes().all(|byte| byte.is_ascii_digit())
+                        && asset.len() == 36 && asset.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+    })
 }
 
 pub fn download_url(value: &str) -> bool {
@@ -187,6 +225,9 @@ pub fn plugin_url(value: &str, id: &str, tag: &str, name: &str) -> bool {
 }
 
 pub fn installer_url(value: &str, repository: &str, tag: &str, name: &str) -> bool {
+    if super::GITHUB_UPDATE_REPO == Some(repository) {
+        return github_server_bundle(value).is_some_and(|(asset_tag, asset_name)| asset_tag == tag && asset_name == name);
+    }
     if !download_url(value) || name.is_empty() || name.contains('/') || name.contains('\\') {
         return false;
     }
@@ -203,16 +244,33 @@ pub fn installer_url(value: &str, repository: &str, tag: &str, name: &str) -> bo
     url.path() == format!("/downloads/{repository}/{}/{}", component(tag), component(name))
 }
 
-/// 每次跳转均检查官网与资源类型，避免由可信入口跳到外部下载站。
+/// 每次跳转均检查资源所属的下载来源。
 pub async fn request(
     value: &str,
     headers: &[(String, String)],
     timeout_ms: Option<u64>,
 ) -> Result<reqwest::Response, UpdateError> {
+    request_inner(value, headers, timeout_ms, false).await
+}
+
+pub(super) async fn request_update_download(
+    value: &str,
+    headers: &[(String, String)],
+) -> Result<reqwest::Response, UpdateError> {
+    request_inner(value, headers, None, github_server_bundle(value).is_some()).await
+}
+
+async fn request_inner(
+    value: &str,
+    headers: &[(String, String)],
+    timeout_ms: Option<u64>,
+    github_bundle: bool,
+) -> Result<reqwest::Response, UpdateError> {
     let github_release = github_release_api_url(value);
-    if !trusted_url(value) && !github_release { return Err(UpdateError::new("更新地址未获允许")); }
-    let download = download_url(value);
+    if !trusted_url(value) && !github_release && !github_bundle { return Err(UpdateError::new("更新地址未获允许")); }
+    let download = github_bundle || download_url(value);
     let valid: fn(&str) -> bool = if github_release { github_release_api_url }
+        else if github_bundle { github_release_asset_redirect }
         else if api_url(value) { api_url }
         else if plugin_download_url(value) { plugin_download_url }
         else if download_url(value) { download_url }
@@ -328,6 +386,8 @@ mod tests {
         let page = "https://github.com/qdog2012/Agent2API/releases";
         assert!(github_release_api_url(&format!("{api}/latest")));
         assert!(github_release_api_url(&format!("{api}?per_page={}", super::super::check::RELEASE_LIST_PER_PAGE)));
+        assert!(github_release_api_url(&format!("{api}/tags/v3.7.0-beta.1")));
+        assert!(!github_release_api_url(&format!("{api}/tags/v3.7.0%2Fescape")));
         assert!(!github_release_api_url(&format!("{api}/latest?extra=1")));
         assert!(!github_release_api_url("https://api.github.com/repos/aimod-cc/Agent2API/releases/latest"));
         assert!(!trusted_url(&format!("{api}/latest")));
@@ -335,6 +395,28 @@ mod tests {
         assert_eq!(release_page("https://agent2api.dev/downloads"), page);
         let tag = format!("{page}/tag/v3.7.0");
         assert_eq!(release_page(&tag), tag);
+    }
+
+    #[test]
+    fn github_container_update_urls_match_the_release_and_asset() {
+        let repo = "qdog2012/Agent2API";
+        let tag = "v3.7.0";
+        let name = "agent2api-server-linux-amd64.tar.gz";
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+        assert!(installer_url(&url, repo, tag, name));
+        assert!(!installer_url(&url, repo, "v3.7.1", name));
+        assert!(!installer_url(&url, repo, tag, "agent2api-server-linux-arm64.tar.gz"));
+        assert!(!installer_url(&url.replace(repo, "other/Agent2API"), repo, tag, name));
+        assert!(github_server_bundle(&format!("{url}?download=1")).is_none());
+        assert!(!download_url(&url));
+
+        let path = "/github-production-release-asset/1494073777/8a7b27eb-e5ae-4c52-860f-c18da6f6d089";
+        let delivery = format!("https://release-assets.githubusercontent.com{path}?se=2026-12-13");
+        assert!(github_release_asset_redirect(&delivery));
+        assert!(github_server_bundle(&delivery).is_none());
+        assert!(!github_release_asset_redirect(&url));
+        assert!(!github_release_asset_redirect(&delivery.replace("release-assets.githubusercontent.com", "example.org")));
+        assert!(!github_release_asset_redirect(&format!("https://release-assets.githubusercontent.com{path}")));
     }
 
     #[test]

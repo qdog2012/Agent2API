@@ -23,8 +23,10 @@ description: Agent2API（workbuddy）仓库的协作与发版规范 —— 分�
 - `main` 专用于同步上游 `aimod-cc/Agent2API`。`mymain` 用于日常开发、PR、正式版、beta 版和更新验证。
 - 每次发版先获取 `aimod-cc/Agent2API` 最新的 `main`，将本地 `main` 同步到该提交，再将 `main` 合并到 `mymain`。在 `mymain` 解决冲突，核对上游提交已包含在 `mymain` 中，再按合并后的代码拟定版本号和发布日志。
 - 用户确认版本号和发布日志后，在 `mymain` 同步版本号、运行测试并构建约定的安装包。发布提交与 GitHub Release 使用同一份已确认的日志。
+- 为 Docker 面板发版时，从发布提交分别运行 `bash scripts/package-linux-update.sh amd64` 和 `bash scripts/package-linux-update.sh arm64`，将两份 Linux 服务端包及各自的 `.sha256` 上传到本仓库 Release。核对 GitHub Release API 的资产状态、体积和 `sha256:` 摘要后公开。
 - 推送 `mymain`，以该分支的发布提交为目标创建版本 tag 和 GitHub Release。先上传并核对约定的文件，再公开 Release。
 - 发布后，核对 tag 指向 `mymain` 的发布提交。使用隔离的旧版实例验证更新检查返回新版本和本仓库发布页，用当前版本号验证同一发布不会再次提示更新。
+- Docker 更新验收在支持 GitHub 下载的旧容器中完成。通过面板下载后点击「安装并重启」，核对容器 ID、`/data` 挂载和启动后的服务端版本。
 
 ## 0.5 源码 / 构建 / 官网 CDN 分工
 

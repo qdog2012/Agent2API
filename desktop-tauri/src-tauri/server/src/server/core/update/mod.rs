@@ -2,6 +2,8 @@
 
 mod check;
 mod download;
+#[cfg(target_os = "linux")]
+pub mod container;
 pub mod capabilities;
 pub mod systemd;
 pub mod windows_service;
@@ -24,7 +26,7 @@ pub mod selfupdate;
 mod version;
 pub mod website;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
@@ -142,6 +144,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct UpdateManager {
     inner: Arc<Mutex<Inner>>,
+    install_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl UpdateManager {
@@ -160,6 +163,7 @@ impl UpdateManager {
                 pending_restart: false,
                 service_update_active: false,
             })),
+            install_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -258,7 +262,17 @@ impl UpdateManager {
                 .filter(|item| item.get("url").and_then(Value::as_str).is_some_and(website::download_url))
                 .cloned()
         };
-        let server_asset = downloadable(latest.as_ref().and_then(|value| value.get("serverBundle")));
+        let container_update = selfupdate::supported();
+        let server_bundle = latest.as_ref().and_then(|value| value.get("serverBundle"));
+        let server_asset = downloadable(server_bundle).or_else(|| {
+            server_bundle.filter(|asset| {
+                container_update && asset["url"].as_str().is_some_and(|url| {
+                    website::github_server_bundle(url).is_some_and(|(_, name)| {
+                        selfupdate::bundle_name().as_deref() == Some(name.as_str())
+                    })
+                })
+            }).cloned()
+        });
         let server_checksum =
             downloadable(latest.as_ref().and_then(|value| value.get("serverChecksums")));
         let latest_text = |key: &str| -> Value {
@@ -331,7 +345,7 @@ impl UpdateManager {
             // selfUpdate 说的是「这个部署能不能原地更新」（平台 + 环境开关），
             // serverAsset 说的是「这一版有没有可下的包」—— 两者分开，面板才能
             // 区分「本部署不支持」与「该版本没提供更新包」这两种不同的提示。
-            "selfUpdate": selfupdate::supported(),
+            "selfUpdate": container_update,
             "serverAsset": server_asset.unwrap_or(Value::Null),
             "serverChecksumUrl": server_checksum.unwrap_or(Value::Null),
             // 「有新版但没有可下载的包」的原因（界面拼在提示里，见 update-panel
@@ -357,22 +371,23 @@ impl UpdateManager {
 
     // ─── 容器内更新（Docker / Linux headless）────────────────────
     //
-    // 与上面的「下载安装包」是两条路：那条给桌面端下安装器（下完由壳启动
-    // 安装程序），这条给容器里的自己换文件（下完由本进程原地替换 + 重启）。
-    // 两条入口都是 POST /api/update/{install,restart} 的唯一实现，
-    // 细节与安全边界见 selfupdate 模块头。
-
-    /// 应用已下载的更新包：校验 → 解包 → 原子替换二进制与 ui 目录。
+    /// 校验固定文件名的更新包，并将主程序和界面保存到数据卷。
     ///
-    /// 下载目录里的文件按**固定文件名**取（`safe_file_name(包名)`），不接受
-    /// 调用方传路径 —— 少一个「把任意文件当成更新包解包替换」的入口。
-    pub async fn install_downloaded(&self, ui_dir: Option<&Path>) -> Result<Value, UpdateError> {
+    #[cfg(not(target_os = "linux"))]
+    pub async fn install_downloaded(&self) -> Result<Value, UpdateError> {
+        Err(UpdateError::with_status(400, "当前部署不支持容器内更新"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn install_downloaded(&self) -> Result<Value, UpdateError> {
         if !selfupdate::supported() {
             return Err(UpdateError::with_status(
                 400,
                 "当前部署不支持容器内更新：需要在容器中运行并设置 AGENT2API_SELF_UPDATE=1",
             ));
         }
+        let _install = self.install_lock.try_lock()
+            .map_err(|_| UpdateError::with_status(409, "已有更新操作正在进行"))?;
         // 下载还在跑的时候文件是半截的：宁可让人等，也不要拿半个包去替换
         if self.lock().task.as_ref().map(|task| task.active).unwrap_or(false) {
             return Err(UpdateError::with_status(400, "更新包还在下载中，请等下载完成后再安装"));
@@ -385,7 +400,7 @@ impl UpdateManager {
             ));
         }
         let bundle = selfupdate::bundle_name().expect("supported 已判定平台与架构");
-        // 安装依据来自内存中的官网发布记录，不接受调用方自选包地址或校验值。
+        // 安装依据来自内存中的发布记录，校验值来自发布源。
         let (bundle_url, version) = {
             let guard = self.lock();
             let latest = guard.latest.clone();
@@ -414,22 +429,28 @@ impl UpdateManager {
             ));
         }
         match compare_versions(&version, CURRENT_VERSION) {
-            Some(order) if order < 0 => {
-                return Err(UpdateError::with_status(400, "容器内更新不支持降级到较旧版本"));
+            Some(0 | -1) => {
+                return Err(UpdateError::with_status(400, "容器内更新需要比当前版本更新的软件包"));
             }
             None => {
                 return Err(UpdateError::with_status(400, "更新包版本号无法比较，已放弃安装"));
             }
             _ => {}
         }
-        assert_downloadable(&bundle_url)?;
+        if let Some((_, name)) = website::github_server_bundle(&bundle_url) {
+            if name != bundle {
+                return Err(UpdateError::with_status(400, "更新包架构与当前容器不匹配"));
+            }
+        } else {
+            assert_downloadable(&bundle_url)?;
+        }
         let archive = self.download_dir().join(safe_file_name(&bundle));
         if !archive.is_file() {
             return Err(UpdateError::with_status(400, "更新包尚未下载，请先点击「下载并更新」"));
         }
         let expected = integrity::trusted_digest(&bundle_url).await
             .map(|(hash, _)| hash)
-            .ok_or_else(|| UpdateError::new("未取得官网更新包的可信校验值，已放弃安装"))?;
+            .ok_or_else(|| UpdateError::new("未取得更新包的可信校验值，已放弃安装"))?;
         let actual = selfupdate::file_sha256(&archive)?;
         if expected != actual {
             logging::log(
@@ -445,8 +466,7 @@ impl UpdateManager {
                 "更新包校验失败（sha256 不匹配），已自动清理旧文件并放弃安装，请重新点击「下载并更新」",
             ));
         }
-        let exe = selfupdate::current_exe_path()?;
-        let outcome = selfupdate::apply(&archive, &exe, ui_dir)?;
+        container::install(&archive, &version)?;
         let _ = std::fs::remove_file(&archive);
         {
             let mut guard = self.lock();
@@ -457,16 +477,13 @@ impl UpdateManager {
         }
         logging::log(
             "[Update]",
-            &format!(
-                "✅ 已在容器内替换程序{}（v{version}），重启后生效",
-                if outcome.ui_updated { "与界面文件" } else { "" }
-            ),
+            &format!("✅ 已将程序与界面写入数据卷（{version}），重启后生效"),
         );
         Ok(json!({
             "applied": true,
             "version": version,
             "needRestart": true,
-            "uiUpdated": outcome.ui_updated,
+            "uiUpdated": true,
             "archive": archive.to_string_lossy(),
         }))
     }

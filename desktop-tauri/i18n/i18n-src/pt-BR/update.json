@@ -124,7 +124,7 @@
   "官网更新包信息异常，请重新检查更新或前往官网下载页": "As informações do pacote oficial são inválidas. Verifique novamente ou acesse a página oficial de downloads.",
   "官网服务暂时不可用，请稍后再试": "O serviço oficial está temporariamente indisponível. Tente novamente mais tarde.",
   "官网服务连接被拒绝，请检查网络或代理端口是否正常": "A conexão com o serviço oficial foi recusada. Verifique sua rede ou porta de proxy.",
-  "容器内更新从官网获取更新包，校验后替换程序与界面并重启服务。账号与配置保留；Compose 镜像标签不变，重建容器时仍使用镜像中的版本。": "As atualizações internas baixam o pacote no site oficial, verificam os arquivos, substituem o programa e a interface e reiniciam o serviço. Contas e configurações são preservadas. A tag no Compose não muda; recriar o contêiner usa a versão da imagem.",
+  "在线更新会校验更新包，把程序和界面保存到数据卷。重建容器时继续挂载同一数据卷，服务会运行较新的版本。": "A atualização online verifica o pacote e salva o programa e a interface web no volume de dados. Ao recriar o contêiner com o mesmo volume, o serviço executa a versão mais recente.",
   "将更新至 {version}。下载和校验完成后会短暂停止服务、替换程序并自动重启；账号与配置会保留。确认后无需再次点击安装。": "Atualizar para {version}? Após o download e a validação, o serviço será brevemente interrompido, os arquivos serão substituídos e o serviço reiniciará automaticamente. Contas e configurações serão preservadas. Não será necessário clicar novamente para instalar.",
   "已加密存储在本地，不显示具体值；粘贴新令牌可覆盖": "Armazenado localmente de forma criptografada, sem exibir o valor; cole um novo token para substituí-lo",
   "已取消": "Cancelado",
