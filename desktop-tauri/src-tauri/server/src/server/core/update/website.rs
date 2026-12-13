@@ -90,6 +90,27 @@ pub fn api_url(value: &str) -> bool {
     })
 }
 
+pub(super) const GITHUB_API_ORIGIN: &str = "https://api.github.com";
+
+pub fn github_release_api_url(value: &str) -> bool {
+    let Some(repository) = super::GITHUB_UPDATE_REPO else { return false; };
+    let Ok(url) = url::Url::parse(value) else { return false; };
+    if url.origin().ascii_serialization() != GITHUB_API_ORIGIN
+        || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+    {
+        return false;
+    }
+    let prefix = format!("/repos/{repository}/releases");
+    match url.path().strip_prefix(&prefix) {
+        Some("") => url.query().is_some_and(|query| {
+            query.strip_prefix("per_page=").and_then(|value| value.parse().ok())
+                == Some(super::check::RELEASE_LIST_PER_PAGE)
+        }),
+        Some("/latest") => url.query().is_none(),
+        _ => false,
+    }
+}
+
 pub fn download_url(value: &str) -> bool {
     trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
         let origin = url.origin().ascii_serialization();
@@ -131,6 +152,19 @@ pub fn community_plugins_download_url(value: &str) -> bool {
 }
 
 pub fn release_page(value: &str) -> String {
+    if let Some(repository) = super::GITHUB_UPDATE_REPO {
+        let path = format!("/{repository}/releases");
+        if url::Url::parse(value).is_ok_and(|url| {
+            url.origin().ascii_serialization() == "https://github.com"
+                && url.username().is_empty() && url.password().is_none()
+                && url.fragment().is_none() && url.query().is_none()
+                && (url.path() == path || url.path().strip_prefix(&format!("{path}/tag/"))
+                    .is_some_and(|tag| !tag.is_empty() && !tag.contains('/')))
+        }) {
+            return value.to_string();
+        }
+        return format!("https://github.com{path}");
+    }
     if url::Url::parse(value).is_ok_and(|url| {
         url.origin().ascii_serialization() == ORIGIN && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
     }) { value.to_string() }
@@ -175,9 +209,11 @@ pub async fn request(
     headers: &[(String, String)],
     timeout_ms: Option<u64>,
 ) -> Result<reqwest::Response, UpdateError> {
-    if !trusted_url(value) { return Err(UpdateError::new("更新只允许访问 Agent2API 官网")); }
+    let github_release = github_release_api_url(value);
+    if !trusted_url(value) && !github_release { return Err(UpdateError::new("更新地址未获允许")); }
     let download = download_url(value);
-    let valid: fn(&str) -> bool = if api_url(value) { api_url }
+    let valid: fn(&str) -> bool = if github_release { github_release_api_url }
+        else if api_url(value) { api_url }
         else if plugin_download_url(value) { plugin_download_url }
         else if download_url(value) { download_url }
         else { trusted_url };
@@ -251,7 +287,7 @@ async fn read_bytes(mut response: reqwest::Response, limit: usize, timeout_ms: u
 }
 
 pub async fn fetch_json_limit(value: &str, timeout_ms: u64, limit: usize) -> Result<JsonResponse, UpdateError> {
-    if !api_url(value) { return Err(UpdateError::new("官网更新地址无效")); }
+    if !api_url(value) && !github_release_api_url(value) { return Err(UpdateError::new("更新地址无效")); }
     let headers = vec![("Accept".to_string(), "application/json".to_string())];
     let response = request(value, &headers, Some(timeout_ms)).await?;
     let status = response.status();
@@ -285,6 +321,21 @@ pub async fn fetch_json_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_update_urls_are_scoped_to_the_fork() {
+        let api = "https://api.github.com/repos/qdog2012/Agent2API/releases";
+        let page = "https://github.com/qdog2012/Agent2API/releases";
+        assert!(github_release_api_url(&format!("{api}/latest")));
+        assert!(github_release_api_url(&format!("{api}?per_page={}", super::super::check::RELEASE_LIST_PER_PAGE)));
+        assert!(!github_release_api_url(&format!("{api}/latest?extra=1")));
+        assert!(!github_release_api_url("https://api.github.com/repos/aimod-cc/Agent2API/releases/latest"));
+        assert!(!trusted_url(&format!("{api}/latest")));
+        assert!(!download_url(&format!("{page}/download/v3.7.0/Agent2API.exe")));
+        assert_eq!(release_page("https://agent2api.dev/downloads"), page);
+        let tag = format!("{page}/tag/v3.7.0");
+        assert_eq!(release_page(&tag), tag);
+    }
 
     #[test]
     fn plugin_download_url_matches_official_and_cdn_plugin_paths_only() {

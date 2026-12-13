@@ -125,10 +125,14 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
     }
     if let Some(id) = target.attempt_key() { tried.retain(|other| other != &id); tried.push(id); }
     let Some(next) = rotate::pick_next_account(service, providers, keys, tried, ctx.pinned_account, &ctx.routing) else {
-        ctx.telemetry.note_error_policy(json!({ "reason": "当前路由没有其他可用对象" })); return false;
+        ctx.telemetry.note_error_policy(json!({ "reason": "当前路由没有其他可用对象" }));
+        error.set_response_status_override(settings.final_failure_status);
+        return false;
     };
     if !super::provider_loop::take_switch(switches_left, switch_total) {
-        ctx.telemetry.note_error_policy(json!({ "reason": "换账号次数已用尽，未继续发送" })); return false;
+        ctx.telemetry.note_error_policy(json!({ "reason": "换账号次数已用尽，未继续发送" }));
+        error.set_response_status_override(settings.final_failure_status);
+        return false;
     }
     logging::console_line("[Upstream]", &format!("统一错误规则「{}」：HTTP {}，顺延到 {}（换号 {}/{}）",
         decision.rule.name, error.status_code, super::account_display(&next), switch_total - *switches_left, switch_total));

@@ -1,5 +1,6 @@
 export const UPDATE_WEBSITE = 'https://agent2api.dev'
 export const UPDATE_CDN = 'https://cdn.agent2api.dev'
+const GITHUB_RELEASES = 'https://github.com/qdog2012/Agent2API/releases'
 
 export function websiteDownloadUrl(value: string): boolean {
   try {
@@ -14,12 +15,15 @@ export function websiteDownloadUrl(value: string): boolean {
 }
 
 export function updatePageUrl(value?: string | null): string {
-  if (!value) return `${UPDATE_WEBSITE}/downloads`
+  if (!value) return GITHUB_RELEASES
   try {
     const url = new URL(value)
-    return url.origin === UPDATE_WEBSITE && !url.username && !url.password
-      && !url.hash ? url.href : `${UPDATE_WEBSITE}/downloads`
-  } catch { return `${UPDATE_WEBSITE}/downloads` }
+    if (url.username || url.password || url.hash) return GITHUB_RELEASES
+    if (url.origin === UPDATE_WEBSITE) return url.href
+    if (!url.search && (url.href === GITHUB_RELEASES ||
+      /^https:\/\/github\.com\/qdog2012\/Agent2API\/releases\/tag\/[^/]+$/.test(url.href))) return url.href
+  } catch { /* Fall back to the repository releases page. */ }
+  return GITHUB_RELEASES
 }
 
 /**

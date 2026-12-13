@@ -136,6 +136,9 @@ export function RoutingErrorsPanel({ api, t, active = true, identity = '', reloa
           <ErrorNumber compact label={t('最多再换账号')} unit={t('个')} value={draft.switches} max={100} disabled={busy} onChange={switches => patch({ switches })} />
           <ErrorNumber compact label={t('重发间隔')} unit={t('秒')} value={draft.intervalSeconds} max={300} disabled={busy} onChange={intervalSeconds => patch({ intervalSeconds })} />
           <ErrorNumber compact label={t('累计等待上限')} unit={t('秒')} value={draft.waitBudgetSeconds} max={300} disabled={busy} onChange={waitBudgetSeconds => patch({ waitBudgetSeconds })} />
+          <ErrorNumber compact label={t('路由失败状态码')} unit='HTTP' value={draft.finalFailureStatus ?? 0} max={599} disabled={busy}
+            hint={t('候选全部失败、换号次数用尽或没有可用候选时使用此状态码。填 0 使用默认行为。')}
+            onChange={status => patch({ finalFailureStatus: status === 0 ? undefined : status })} />
         </div>
         <Popover>
           <PopoverTrigger render={<Button variant='ghost' size='icon-sm' aria-label={t('重试计数说明')} />}>
@@ -144,6 +147,7 @@ export function RoutingErrorsPanel({ api, t, active = true, identity = '', reloa
           <PopoverContent className='re-limit-help' align='end'>
             <p>{t('不含首发；重发次数由整条请求共用。每次换号都计数，包括 429。')}</p>
             <p>{t('某家提供商需要单独加码重发时，可在其规则内单独指定次数与间隔，不影响其他提供商。')}</p>
+            <p>{t('候选全部失败、换号次数用尽或没有可用候选时使用此状态码。填 0 使用默认行为。')}</p>
           </PopoverContent>
         </Popover>
       </div>

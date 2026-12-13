@@ -51,6 +51,7 @@ export type ErrorSettings = {
   switches: number
   intervalSeconds: number
   waitBudgetSeconds: number
+  finalFailureStatus?: number
   cooldownFloorSeconds: number
   backoff: boolean
   backoffSeconds: number
@@ -473,6 +474,10 @@ export function describeRulePlain(
 }
 
 export function errorPolicyValidation(settings: ErrorSettings, t: ErrorTranslate): string | null {
+  const status = settings.finalFailureStatus
+  if (status !== undefined && (!Number.isInteger(status) || status < 400 || status > 599)) {
+    return t('路由失败状态码必须是 400–599 的整数')
+  }
   const fields: [number, number, number, string][] = [
     [settings.resends, 0, 10, t('原账号重发')],
     [settings.switches, 0, 100, t('最多再换账号')],

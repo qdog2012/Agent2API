@@ -115,6 +115,7 @@ permissions:
 
 jobs:
   dispatch:
+    if: github.repository == 'aimod-cc/Agent2API'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

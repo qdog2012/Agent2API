@@ -16,14 +16,27 @@ use serde_json::Value;
 
 use crate::server::config::UpdateChannels;
 
-/// 官网发布策略尚未取得时使用的产物标识；所有查询仍通过官网。
-pub const DEFAULT_REPO: &str = "Agent2Builder/agent2api-releases";
+/// 指定独立发布仓库时，只用该仓库的 GitHub Releases 检查应用版本。
+pub const GITHUB_UPDATE_REPO: Option<&str> = Some("qdog2012/Agent2API");
+pub const DEFAULT_REPO: &str = match GITHUB_UPDATE_REPO {
+    Some(repository) => repository,
+    None => "Agent2Builder/agent2api-releases",
+};
 
 /// 项目主页与开源链接不属于更新来源。
 pub const SOURCE_REPO: &str = "aimod-cc/Agent2API";
 
 pub fn api_base() -> &'static str {
     super::website::API_BASE
+}
+
+pub fn app_releases_api(repository: &str) -> String {
+    let base = if GITHUB_UPDATE_REPO == Some(repository) {
+        super::website::GITHUB_API_ORIGIN
+    } else {
+        api_base()
+    };
+    format!("{base}/repos/{repository}/releases")
 }
 
 /// 安装包体积上限：只用于拦明显异常的响应，避免把磁盘写满（Node 版 600MB）

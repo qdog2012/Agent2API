@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::server::core::task_state;
-use super::version::{compare_versions, DEFAULT_REPO};
+use super::version::{compare_versions, DEFAULT_REPO, GITHUB_UPDATE_REPO};
 
 const TRUSTED_KEY: &str = "updateWebsiteTrustedApp";
 
@@ -49,12 +49,18 @@ impl AppIndex {
 }
 
 pub fn cached() -> AppIndex {
+    if GITHUB_UPDATE_REPO.is_some() {
+        return AppIndex::default();
+    }
     task_state::read(TRUSTED_KEY).ok().and_then(|state| state.value)
         .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default()
 }
 
 pub async fn resolve() -> AppIndex {
     let previous = cached();
+    if GITHUB_UPDATE_REPO.is_some() {
+        return previous;
+    }
     let fallback = format!("{}/app.json", super::website::API_BASE);
     let response = match super::website::fetch_json_with_fallback(super::website::CDN_APP_INDEX_URL, &fallback, 15_000).await {
         Ok(response) if response.status.is_success() => response,

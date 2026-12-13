@@ -18,9 +18,9 @@ use agent2api_server::server::core::proxies::{
     resolve_account_proxy, ProxyResolution, ResolvedProxy, CLASH_MIXED_UID,
 };
 use agent2api_server::server::core::update::{
-    api_base, asset_suffixes, assert_downloadable, compare_versions, installer_kind,
+    api_base, app_releases_api, asset_suffixes, assert_downloadable, compare_versions, installer_kind,
     installer_suffixes, is_prerelease_version, parse_digest, pick_installer, pick_listed_release,
-    safe_file_name, set_desktop_shell, website, DEFAULT_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
+    safe_file_name, set_desktop_shell, website, DEFAULT_REPO, GITHUB_UPDATE_REPO, MAX_INSTALLER_BYTES, SOURCE_REPO,
 };
 use futures::StreamExt;
 use serde::Deserialize;
@@ -304,11 +304,14 @@ async fn website_request(
     headers: &[(&str, &str)],
     timeout_ms: Option<u64>,
 ) -> Result<reqwest::Response, String> {
-    if !website::trusted_url(value) {
-        return Err("更新只允许访问 Agent2API 官网".to_string());
+    let github_release = website::github_release_api_url(value);
+    if !website::trusted_url(value) && !github_release {
+        return Err("更新地址未获允许".to_string());
     }
     let download = website::download_url(value);
-    let valid: fn(&str) -> bool = if website::api_url(value) {
+    let valid: fn(&str) -> bool = if github_release {
+        website::github_release_api_url
+    } else if website::api_url(value) {
         website::api_url
     } else if download {
         website::download_url
@@ -371,8 +374,8 @@ async fn website_request(
 }
 
 async fn fetch_json(url: &str, timeout_ms: u64) -> Result<(reqwest::StatusCode, Value), String> {
-    if !website::api_url(url) {
-        return Err("官网更新地址无效".to_string());
+    if !website::api_url(url) && !website::github_release_api_url(url) {
+        return Err("更新地址无效".to_string());
     }
     let response = website_request(url, &[("Accept", "application/json")], Some(timeout_ms)).await?;
     let status = response.status();
@@ -428,6 +431,9 @@ fn parse_app_index(value: &Value) -> Option<AppIndex> {
 }
 
 async fn resolve_app_index() -> AppIndex {
+    if GITHUB_UPDATE_REPO.is_some() {
+        return AppIndex::default();
+    }
     let now = now_ms();
     {
         let guard = lock();
@@ -607,7 +613,12 @@ async fn fetch_release(
     required: Option<&Value>,
 ) -> Result<Option<Value>, String> {
     let target = required.and_then(|rule| rule["targetVersion"].as_str());
-    if let Ok((status, feed)) = fetch_json(website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await {
+    let feed = if GITHUB_UPDATE_REPO == Some(repository) {
+        None
+    } else {
+        fetch_json(website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await.ok()
+    };
+    if let Some((status, feed)) = feed {
         if status.is_success()
             && feed.get("repository").and_then(Value::as_str) == Some(repository)
             && feed.get("releases").is_some_and(Value::is_array)
@@ -637,19 +648,13 @@ async fn fetch_release(
         }
     }
 
+    let releases = app_releases_api(repository);
     let url = if let Some(target_ver) = target {
-        format!(
-            "{}/repos/{repository}/releases/tags/v{}",
-            api_base(),
-            target_ver.trim_start_matches(['v', 'V'])
-        )
+        format!("{releases}/tags/v{}", target_ver.trim_start_matches(['v', 'V']))
     } else if channels.beta {
-        format!(
-            "{}/repos/{repository}/releases?per_page={RELEASE_LIST_PER_PAGE}",
-            api_base()
-        )
+        format!("{releases}?per_page={RELEASE_LIST_PER_PAGE}")
     } else {
-        format!("{}/repos/{repository}/releases/latest", api_base())
+        format!("{releases}/latest")
     };
     let (status, payload) = fetch_json(&url, REQUEST_TIMEOUT_MS).await?;
     let code = status.as_u16();
@@ -660,7 +665,7 @@ async fn fetch_release(
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(format!("官网更新服务返回 HTTP {code}"));
+        return Err(format!("版本检查返回 HTTP {code}"));
     }
     let valid = if channels.beta && target.is_none() {
         payload.is_array()
@@ -738,12 +743,13 @@ fn build_snapshot(current_version: &str) -> Value {
             "installSupported": true,
             "reason": Value::Null,
         },
-        "updateSource": "website",
+        "updateSource": if GITHUB_UPDATE_REPO.is_some() { "github" } else { "website" },
         "forceUpdate": force_update,
         "currentVersion": current_version,
         "latestVersion": if latest_tag.is_empty() { Value::Null } else { Value::String(latest_tag.to_string()) },
         "hasUpdate": match comparison {
             Some(order) => Value::Bool(order > 0),
+            None if channel_current && guard.checked_at > 0 && latest.is_none() => Value::Bool(false),
             None => Value::Null,
         },
         "comparison": match comparison {

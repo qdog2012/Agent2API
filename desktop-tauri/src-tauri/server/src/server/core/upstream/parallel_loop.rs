@@ -125,6 +125,7 @@ pub(super) async fn try_forward_parallel<'a>(
     let mut excluded_providers: HashSet<String> = HashSet::new();
     let mut finished_attempts: Vec<AttemptDetail> = Vec::new();
     let mut best_failure: Option<(i32, GatewayError)> = None;
+    let mut stopped_early = false;
     let mut next_branch_id: usize = 0;
     let mut attempts_started: usize = 0;
     let mut refill_seq: usize = 0;
@@ -554,6 +555,7 @@ pub(super) async fn try_forward_parallel<'a>(
                         }
 
                         if disposition.hard_stop {
+                            stopped_early = true;
                             if keep_in_flight {
                                 // 本路一直没有可交付事件：禁止再发新请求，但不能用心跳超限
                                 // 或读超时撤销已经发出的其他路（它们不属于重放）。
@@ -648,9 +650,12 @@ pub(super) async fn try_forward_parallel<'a>(
     });
     ctx.telemetry.record_parallel_all_failed(finished_attempts, summary);
 
-    let err = best_failure
+    let mut err = best_failure
         .map(|(_, error)| error)
         .unwrap_or_else(|| GatewayError::with_status(503, "并发请求所有候选均失败，无可用响应"));
+    if !stopped_early && err.routing_error.as_ref().is_none_or(|decision| decision.switches()) {
+        err.set_response_status_override(ctx.error_policy.settings.final_failure_status);
+    }
     Err(err)
 }
 

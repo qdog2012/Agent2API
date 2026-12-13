@@ -230,7 +230,7 @@ function renderCheckState(): void {
       publish({
         badgeText: t('有新版本'),
         badgeTone: 'warn',
-        stateText: t('发现新版本 {latest}（当前 {current}），但这一版没有提供本机安装包（{reason}）；可到官网手动下载。{at}', {
+        stateText: info.updateSource === 'github' ? '' : t('发现新版本 {latest}（当前 {current}），但这一版没有提供本机安装包（{reason}）；可到官网手动下载。{at}', {
           latest: String(info.latestVersion || ''),
           current: String(info.currentVersion || snap.currentVersion || ''),
           reason: missingAssetReasonFor(info),
@@ -645,7 +645,7 @@ function actionButton(state: Snapshot): { label: string; disabled: boolean; kind
   if (state.phase === 'failed') return { label: t('重试下载'), disabled: state.actionBusy, kind: 'primary' }
   if (state.info?.hasUpdate === true) {
     return {
-      label: state.info.asset?.url ? t('下载并安装') : t('前往官网下载'),
+      label: state.info.asset?.url ? t('下载并安装') : t('查看发布页'),
       disabled: state.actionBusy,
       kind: state.info.asset?.url ? 'primary' : 'manual',
     }

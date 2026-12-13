@@ -60,6 +60,20 @@ mod tests {
     use crate::server::config::error_policy::{CooldownMode, CooldownScope, ErrorAction, ErrorKind, ErrorRule, PluginErrorRule};
 
     #[test]
+    fn error_policy_accepts_an_optional_final_failure_status() {
+        let mut settings = serde_json::to_value(ErrorSettings::default()).unwrap();
+        assert_eq!(parse_settings(settings.clone()).unwrap().final_failure_status, None);
+
+        settings["finalFailureStatus"] = json!(402);
+        let parsed = parse_settings(settings.clone()).unwrap();
+        assert_eq!(parsed.final_failure_status, Some(402));
+        assert!(parsed.validate().is_ok());
+
+        settings["finalFailureStatus"] = json!(200);
+        assert!(parse_settings(settings).unwrap().validate().is_err());
+    }
+
+    #[test]
     fn parse_settings_accepts_plugin_rule_metadata_and_strips_it() {
         let mut settings = serde_json::to_value(ErrorSettings::default()).unwrap();
         let plugin_rule = PluginErrorRule {

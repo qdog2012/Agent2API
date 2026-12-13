@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import { updatePageUrl, UPDATE_WEBSITE, websiteDownloadUrl } from '../../../ui-shared/updates'
 import { apiCall } from './client'
 import { nativePlatform } from './servers'
 
@@ -6,26 +7,6 @@ declare const __APP_VERSION__: string
 
 export const APP_VERSION: string =
   typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '3.5.0-beta.8'
-
-const UPDATE_WEBSITE = 'https://agent2api.dev'
-const UPDATE_CDN = 'https://cdn.agent2api.dev'
-
-function isAllowedWebsiteDownload(value: string): boolean {
-  try {
-    const url = new URL(value)
-    if (url.username || url.password || url.search || url.hash) return false
-    if (url.origin === UPDATE_WEBSITE) return url.pathname.startsWith('/downloads/')
-    if (url.origin === UPDATE_CDN) {
-      return (
-        url.pathname.startsWith('/agent2api/installers/') ||
-        url.pathname.startsWith('/agent2api/plugins/')
-      )
-    }
-    return false
-  } catch {
-    return false
-  }
-}
 
 export function resolveUpdatePageUrl(
   value?: string | null,
@@ -35,17 +16,8 @@ export function resolveUpdatePageUrl(
     prerelease?: boolean
   },
 ): string {
-  let target: URL
-  try {
-    const parsed = value ? new URL(value) : new URL(`${UPDATE_WEBSITE}/downloads`)
-    target =
-      parsed.origin === UPDATE_WEBSITE && !parsed.username && !parsed.password && !parsed.hash
-        ? parsed
-        : new URL(`${UPDATE_WEBSITE}/downloads`)
-  } catch {
-    target = new URL(`${UPDATE_WEBSITE}/downloads`)
-  }
-  if (target.pathname === '/downloads' || target.pathname === '/downloads/') {
+  const target = new URL(updatePageUrl(value))
+  if (target.origin === UPDATE_WEBSITE && (target.pathname === '/downloads' || target.pathname === '/downloads/')) {
     if (
       (options?.platform === 'android' || options?.platform === 'ios') &&
       !target.searchParams.has('platform')
@@ -102,14 +74,14 @@ function normalizeUpdateResult(raw: RawCheckResult): MobileUpdateInfo {
       : platform === 'android'
         ? raw.androidAsset
         : null
-  if (rawAsset?.url && !isAllowedWebsiteDownload(rawAsset.url)) {
+  if (rawAsset?.url && !websiteDownloadUrl(rawAsset.url)) {
     throw new Error('官网安装包校验地址不合法，请重新检查')
   }
   const asset = rawAsset && rawAsset.url ? rawAsset : null
   const prerelease = Boolean(raw.prerelease)
   const latestVersion = raw.latestVersion || null
   const hasUpdate =
-    platform === 'web'
+    platform === 'web' || raw.updateSource === 'github'
       ? raw.hasUpdate === true
         ? true
         : raw.hasUpdate === false
@@ -212,7 +184,7 @@ export async function downloadApk(
         : '当前运行在网页端，刷新页面即可获取最新界面',
     )
   }
-  if (!isAllowedWebsiteDownload(url)) {
+  if (!websiteDownloadUrl(url)) {
     throw new Error('更新包必须来自官网可信地址')
   }
   const plan = await apiCall<{ url: string; sha256: string; size: number }>(
@@ -221,7 +193,7 @@ export async function downloadApk(
   )
   if (
     plan.url !== url ||
-    !isAllowedWebsiteDownload(plan.url) ||
+    !websiteDownloadUrl(plan.url) ||
     !/^[0-9a-fA-F]{64}$/.test(plan.sha256 || '') ||
     !Number.isSafeInteger(plan.size) ||
     plan.size <= 0

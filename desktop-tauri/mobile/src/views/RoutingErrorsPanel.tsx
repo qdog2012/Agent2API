@@ -233,6 +233,11 @@ export function RoutingErrorsPanel({ refreshNonce }: { refreshNonce: number }) {
           <NumberField label={t('最多再换号(个)')} value={draft.switches} min={0} max={100} onChange={switches => patchDraft({ switches })} />
           <NumberField label={t('重发间隔(秒)')} value={draft.intervalSeconds} min={0} max={300} onChange={intervalSeconds => patchDraft({ intervalSeconds })} />
           <NumberField label={t('累计等待上限(秒)')} value={draft.waitBudgetSeconds} min={0} max={300} onChange={waitBudgetSeconds => patchDraft({ waitBudgetSeconds })} />
+          <NumberField label={t('路由失败状态码')} value={draft.finalFailureStatus ?? 0} min={0} max={599} disabled={saving}
+            onChange={status => patchDraft({ finalFailureStatus: status === 0 ? undefined : status })} />
+        </div>
+        <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 8 }}>
+          {t('候选全部失败、换号次数用尽或没有可用候选时使用此状态码。填 0 使用默认行为。')}
         </div>
       </CommonCard>
 

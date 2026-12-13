@@ -101,6 +101,8 @@ pub struct ErrorSettings {
     pub switches: u64,
     pub interval_seconds: u64,
     pub wait_budget_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_failure_status: Option<u16>,
     pub cooldown_floor_seconds: u64,
     pub backoff: bool,
     pub backoff_seconds: u64,
@@ -121,7 +123,7 @@ impl Default for ErrorSettings {
             resends: super::DEFAULT_RETRY_COUNT as u64,
             switches: super::DEFAULT_RETRY_SWITCH_COUNT as u64,
             interval_seconds: super::DEFAULT_RETRY_INTERVAL_SECONDS as u64,
-            wait_budget_seconds: 30, cooldown_floor_seconds: 30,
+            wait_budget_seconds: 30, final_failure_status: None, cooldown_floor_seconds: 30,
             backoff: true, backoff_seconds: 30, backoff_cap_seconds: 300, sink: true, sink_seconds: 1800,
             breaker: false, breaker_failures: 5, breaker_seconds: 60, breaker_successes: 2,
             rules: default_rules(), overrides: Vec::new(),
@@ -199,6 +201,9 @@ pub enum RuleSource { Override, Plugin, Global }
 
 impl ErrorSettings {
     pub fn validate(&self) -> Result<(), String> {
+        if self.final_failure_status.is_some_and(|status| !(400..600).contains(&status)) {
+            return Err("路由失败状态码必须是 400–599 的整数".into());
+        }
         let bounds = [
             (self.resends, 0, 10, "原账号重发次数"), (self.switches, 0, MAX_SWITCHES, "换账号上限"),
             (self.interval_seconds, 0, 300, "重发间隔"), (self.wait_budget_seconds, 0, 300, "累计等待上限"),

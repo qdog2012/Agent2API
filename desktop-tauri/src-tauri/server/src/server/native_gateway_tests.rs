@@ -355,6 +355,76 @@ fn native_gateway_regression_matrix() {
 }
 
 #[test]
+fn native_gateway_routing_failure_status() {
+    crate::test_support::isolated(concat!(module_path!(), "::native_gateway_routing_failure_status"), || {
+        crate::test_support::runtime().block_on(async {
+            let harness = Harness::new();
+            let upstream = Mock::new().await;
+            let provider = "custom-routing-failure-test";
+            let model = "routing-failure-test";
+            let key = "key-routing-failure-test";
+            let account = harness.provider(
+                provider,
+                "chat_completions",
+                &upstream,
+                json!([{"id": model, "enabled": true}]),
+                json!([]),
+            );
+            harness.key(key, &[provider], &[model]);
+            let request = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+
+            for (override_status, expected_status) in [(None, 503), (Some(402), 402)] {
+                let mut settings = config::error_policy::ErrorSettings::default();
+                settings.resends = 0;
+                settings.switches = 0;
+                settings.backoff = false;
+                settings.final_failure_status = override_status;
+                let revision = config::error_policy::revision(&config::error_policy::snapshot());
+                config::error_policy::save(settings, &revision).unwrap();
+
+                upstream.push(Reply::failure(503, json!({"error": {"message": "test upstream unavailable"}})));
+                let (status, _, body) = harness.call("/v1/chat/completions", key, request.clone()).await;
+                assert_eq!(status.as_u16(), expected_status, "{}", String::from_utf8_lossy(&body));
+                assert!(String::from_utf8_lossy(&body).contains("test upstream unavailable"));
+            }
+            assert_eq!(upstream.count(), 2);
+
+            let second_upstream = Mock::new().await;
+            let second_provider = "custom-routing-failure-second";
+            harness.provider(
+                second_provider,
+                "chat_completions",
+                &second_upstream,
+                json!([{"id": model, "enabled": true}]),
+                json!([]),
+            );
+            let parallel_key = "key-routing-failure-parallel-test";
+            harness.key(parallel_key, &[provider, second_provider], &[model]);
+            let parallel = config::parallel_policy::ParallelSettings {
+                enabled: true,
+                enabled_targets: vec![format!("model:{model}")],
+                refill_attempts: 0,
+                ..Default::default()
+            };
+            let revision = config::parallel_policy::revision(&config::parallel_policy::snapshot());
+            config::parallel_policy::save(parallel, &revision).unwrap();
+            let failure = Reply::failure(503, json!({"error": {"message": "parallel upstream unavailable"}}));
+            upstream.push(failure.clone());
+            second_upstream.push(failure);
+            let (status, _, body) = harness.call("/v1/chat/completions", parallel_key, request.clone()).await;
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(upstream.count(), 3);
+            assert_eq!(second_upstream.count(), 1);
+
+            harness.state.store().update_account(&account, &json!({"enabled": false})).unwrap();
+            let (status, _, body) = harness.call("/v1/chat/completions", key, request).await;
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(upstream.count(), 3);
+        });
+    });
+}
+
+#[test]
 fn gemini_native_and_cross_protocol_gateway_roundtrip() {
     crate::test_support::isolated(
         concat!(module_path!(), "::gemini_native_and_cross_protocol_gateway_roundtrip"),

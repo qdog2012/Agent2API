@@ -403,6 +403,10 @@ function renderCheckResult(): void {
   }
   if (info.hasUpdate === true) {
     setBadge(t('有新版本'), 'warn')
+    if (info.updateSource === 'github') {
+      setState('')
+      return
+    }
     if (isManualUpdate(info)) {
       const reason = manualUpdateReason(info)
       setState(t('发现新版本 {latest}（当前 {current}）。{reason}{at}', {
@@ -973,7 +977,7 @@ async function downloadOrCancel(): Promise<void> {
   if (busy) return
   const current = getSnapshot()
   if (serviceTaskActive(serviceUpdateTask(current.info))) return
-  if (isManualUpdate(current.info)) {
+  if (isManualUpdate(current.info) || current.info?.updateSource === 'github') {
     const url = downloadAsset(current.info)?.url || updatePageUrl(current.info?.pageUrl)
     if (url) await openExternal(url)
     return
@@ -1172,6 +1176,9 @@ function downloadButton(snap: Snapshot): { label: string; disabled: boolean; kin
   if (snap.info?.pendingRestart === true && snap.phase === 'idle') {
     return { label: t('立即重启'), disabled: snap.actionBusy, kind: 'primary' }
   }
+  if (snap.info?.updateSource === 'github' && snap.info.hasUpdate === true) {
+    return { label: t('查看发布页'), disabled: snap.actionBusy, kind: 'manual' }
+  }
   // 有更新且真的有可下载资产时才给出按钮：桌面看 asset（安装器），
   // 容器看 serverAsset（服务端包）—— 该版本没挂对应资产时退回纯提示
   const actionable = snap.info?.hasUpdate === true && !!downloadAsset(snap.info)?.url
@@ -1246,7 +1253,9 @@ function UpdatePanel() {
         { value: 'feedback', label: t('反馈与需求') },
       ]
 
-  const tipText = snap.info?.updateCapability?.deployment === 'windows-service'
+  const tipText = snap.info?.updateSource === 'github'
+    ? `${t('软件版本检查')} · ${snap.info.repository || 'GitHub Releases'}`
+    : snap.info?.updateCapability?.deployment === 'windows-service'
     ? t('Windows 服务一键更新从官网获取并核验更新包，再由独立升级进程停止服务、备份替换并重新启动。账号与配置保留，确认新版运行后页面自动刷新。')
     : snap.info?.updateCapability?.deployment === 'systemd'
       ? t('systemd 一键更新从官网获取并核验更新包，再由受限升级程序备份替换、重启并确认版本。服务运行账号、账号数据与配置均保持不变。')

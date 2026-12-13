@@ -34,7 +34,7 @@ import { t } from '../i18n'
  *  后端在「仓库暂无发布版本」「版本号无法解析」等情形下会给 null */
 export type UpdateInfo = {
   updateCapability?: UpdateCapability
-  updateSource?: 'website'
+  updateSource?: 'website' | 'github'
   systemdTask?: ServiceUpdateTask | null
   serviceTask?: ServiceUpdateTask | null
   forceUpdate?: ForceUpdatePolicy | null

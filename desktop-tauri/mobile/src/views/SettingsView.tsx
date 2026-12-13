@@ -517,7 +517,7 @@ export function SettingsView() {
                     : '正在连接官网下载安装包…'
                   : gatewayVer
                     ? `网关服务端 v${gatewayVer}`
-                    : '检查官方网站最新客户端版本'}
+                    : '检查最新客户端版本'}
               </div>
             </div>
           </div>
@@ -548,7 +548,7 @@ export function SettingsView() {
               className='fc-btn is-primary is-sm is-pill'
               onClick={selfUpdate ? handleDownloadApk : handleOpenExternalUpdate}
             >
-              {selfUpdate ? '立即更新' : hasDirectIpa ? '下载 IPA' : '官网下载'}
+              {selfUpdate && updateInfo?.asset?.url ? '立即更新' : hasDirectIpa ? '下载 IPA' : '查看发布页'}
             </button>
           ) : (
             <button
@@ -595,7 +595,7 @@ export function SettingsView() {
                 className='fc-btn is-tonal is-sm is-pill'
                 onClick={() => void openExternalUrl(updatePageUrl)}
               >
-                官网下载页
+                查看发布页
               </button>
             ) : null}
           </div>

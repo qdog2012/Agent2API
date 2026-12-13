@@ -205,8 +205,8 @@ function UpdateModal({ info, onGoUpdate, onClose }: UpdateModalProps) {
           <Button variant='outline' onClick={onClose}>{t('取消')}</Button>
           {canDownload
             ? <Button variant='default' onClick={handleGo}>{manual ? t('下载服务端包') : t('去更新')}</Button>
-            : (!isSelfUpdate(info) && pageUrl)
-              ? <Button variant='default' onClick={handleOpenRelease}>{t('到官网下载')}</Button>
+            : ((info.updateSource === 'github' || !isSelfUpdate(info)) && pageUrl)
+              ? <Button variant='default' onClick={handleOpenRelease}>{t('查看发布页')}</Button>
               : null}
         </DialogFooter>
       </DialogContent>

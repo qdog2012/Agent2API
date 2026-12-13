@@ -32,11 +32,11 @@ use serde_json::{json, Map, Value};
 use crate::server::{config, logging};
 
 pub use version::{
-    api_base, asset_suffixes, assert_downloadable, compare_versions, desktop_shell,
+    api_base, app_releases_api, asset_suffixes, assert_downloadable, compare_versions, desktop_shell,
     installer_kind, installer_suffixes, is_prerelease_version, parse_version, pick_android_apk,
     pick_asset_by_name, pick_installer, pick_ios_ipa, pick_listed_release, safe_file_name,
     server_bundle_name, set_desktop_shell, UpdateError, DEFAULT_REPO, MAX_INSTALLER_BYTES,
-    SOURCE_REPO,
+    GITHUB_UPDATE_REPO, SOURCE_REPO,
 };
 pub use integrity::{download_plan, parse_digest};
 
@@ -292,7 +292,7 @@ impl UpdateManager {
         } else { systemd_task.clone() };
         json!({
             "updateCapability": capability,
-            "updateSource": "website",
+            "updateSource": if GITHUB_UPDATE_REPO.is_some() { "github" } else { "website" },
             "serviceTask": service_task,
             "systemdTask": systemd_task,
             "forceUpdate": force_update,

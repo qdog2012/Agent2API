@@ -1,4 +1,4 @@
-//! 软件版本检查共用持久化排期，版本信息只从官网取得。
+//! 软件版本检查共用持久化排期，手动与自动检查使用相同的发布源。
 //! 手动检查跳过自动排期，重叠请求共用结果。
 
 use serde_json::{json, Value};
@@ -8,8 +8,8 @@ use crate::server::core::task_state::{self, Claim, TaskState};
 use crate::server::logging;
 
 use super::{
-    api_base, pick_android_apk, pick_asset_by_name, pick_installer, pick_ios_ipa,
-    server_bundle_name, version, UpdateError, UpdateManager, CURRENT_VERSION,
+    app_releases_api, pick_android_apk, pick_asset_by_name, pick_installer, pick_ios_ipa,
+    server_bundle_name, version, UpdateError, UpdateManager, CURRENT_VERSION, GITHUB_UPDATE_REPO,
 };
 
 /// 官网版本查询请求的超时，安装包下载另有逐块读取超时。
@@ -82,6 +82,9 @@ impl UpdateManager {
         let mut result = self.build_check_result(current_version);
         let channel_current = self.current_channel_result(state);
         result["checked"] = json!(state.last_success_at > 0 && channel_current);
+        if result["checked"] == true && state.value.as_ref().is_some_and(|value| value["release"].is_null()) {
+            result["hasUpdate"] = json!(false);
+        }
         result["channelChanged"] = json!(state.value.is_some() && !channel_current);
         result["channels"] = json!(config::update_channels());
         result["checkedAt"] = json!(state.last_success_at);
@@ -305,7 +308,7 @@ impl UpdateManager {
         self.run_claimed_check(current_version, guard, recorder).await
     }
 
-    /// 优先从官网静态 CDN 拉取发布清单挑选版本，必要时回退实时 API；没有候选版本时视为无更新。
+    /// 按更新源查询发布记录；没有候选版本时视为无更新。
     async fn fetch_release(
         &self,
         channels: UpdateChannels,
@@ -315,7 +318,12 @@ impl UpdateManager {
         let beta = channels.beta;
         let target = required.and_then(|rule| rule["targetVersion"].as_str());
 
-        if let Ok(feed) = super::website::fetch_json(super::website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await {
+        let feed = if GITHUB_UPDATE_REPO == Some(repository.as_str()) {
+            None
+        } else {
+            super::website::fetch_json(super::website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await.ok()
+        };
+        if let Some(feed) = feed {
             if feed.status.is_success()
                 && feed.value.get("repository").and_then(Value::as_str) == Some(repository.as_str())
                 && feed.value.get("releases").is_some_and(Value::is_array)
@@ -340,12 +348,13 @@ impl UpdateManager {
             }
         }
 
+        let releases = app_releases_api(&repository);
         let url = if let Some(target) = target {
-            format!("{}/repos/{repository}/releases/tags/v{}", api_base(), target.trim_start_matches(['v', 'V']))
+            format!("{releases}/tags/v{}", target.trim_start_matches(['v', 'V']))
         } else if beta {
-            format!("{}/repos/{repository}/releases?per_page={RELEASE_LIST_PER_PAGE}", api_base())
+            format!("{releases}?per_page={RELEASE_LIST_PER_PAGE}")
         } else {
-            format!("{}/repos/{repository}/releases/latest", api_base())
+            format!("{releases}/latest")
         };
         let response = super::website::fetch_json(&url, REQUEST_TIMEOUT_MS).await?;
         let status = response.status.as_u16();
@@ -354,7 +363,7 @@ impl UpdateManager {
         }
         if status == 404 { return Ok(None); }
         if !response.status.is_success() {
-            return Err(UpdateError::new(format!("官网更新服务返回 HTTP {status}")));
+            return Err(UpdateError::new(format!("版本检查返回 HTTP {status}")));
         }
         let payload = response.value;
         let valid = if beta && target.is_none() { payload.is_array() }
@@ -384,7 +393,7 @@ impl UpdateManager {
 /// 30 条足够覆盖「取版本最高的一个」这件事：活跃仓库的发布间隔远大于此，
 /// 而响应体积仍很小（列表不带文件内容）。**别降到个位数** —— 热修补丁会排到
 /// 更旧的位置，取太少会漏掉真正版本最高的那一版。
-const RELEASE_LIST_PER_PAGE: u32 = 30;
+pub(super) const RELEASE_LIST_PER_PAGE: u32 = 30;
 
 /// 官网的发布对象 → 内部形状（`build_check_result` 与容器内更新读它）。
 ///

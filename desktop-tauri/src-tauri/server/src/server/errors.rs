@@ -37,6 +37,8 @@ pub const QUOTA_LIMIT_CODE: i64 = 6004;
 pub struct GatewayError {
     pub message: String,
     pub status_code: i32,
+    /// 路由结束时可覆盖客户端 HTTP 状态码，保留内部错误与原始尝试明细。
+    response_status_override: Option<u16>,
     pub upstream_code: Option<i64>,
     pub code: Option<String>,
     /// 容量/限流类错误的可区分原因（如 `memory_pressure`、`concurrency_limit`、`account_busy`）。
@@ -73,6 +75,7 @@ impl GatewayError {
         Self {
             message: message.into(),
             status_code: 500,
+            response_status_override: None,
             upstream_code: None,
             code: None,
             reason: None,
@@ -91,6 +94,7 @@ impl GatewayError {
         Self {
             message: message.into(),
             status_code: status,
+            response_status_override: None,
             upstream_code: None,
             code: None,
             reason: None,
@@ -278,9 +282,19 @@ impl GatewayError {
         response
     }
 
+    pub(crate) fn set_response_status_override(&mut self, status: Option<u16>) {
+        self.response_status_override = status.filter(|status| (400..600).contains(status));
+    }
+
+    pub(crate) fn with_response_status_override(mut self, status: Option<u16>) -> Self {
+        self.set_response_status_override(status);
+        self
+    }
+
     /// HTTP 状态码
     pub fn http_status(&self) -> StatusCode {
-        StatusCode::from_u16(self.safe_status() as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        let status = self.response_status_override.unwrap_or_else(|| self.safe_status() as u16);
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
 }
 

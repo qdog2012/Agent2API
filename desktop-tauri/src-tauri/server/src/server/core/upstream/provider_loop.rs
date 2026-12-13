@@ -602,7 +602,9 @@ pub(super) async fn forward_with_providers(
     }
     if candidates.is_empty() {
         if ctx.routing.group.is_some() {
-            return Err(GatewayError::with_status(503, "此路由组没有参与成员，请在路由页加入模型；未回退全局或默认提供商").with_code("route_empty"));
+            return Err(GatewayError::with_status(503, "此路由组没有参与成员，请在路由页加入模型；未回退全局或默认提供商")
+                .with_code("route_empty")
+                .with_response_status_override(ctx.error_policy.settings.final_failure_status));
         }
         // 空链有两条来源（见 `route_for_forward`）：注册表里连默认 provider 都
         // 没有，或者这个名字的承载家**全被关闭**（那时不回落默认家）。后者是
@@ -627,14 +629,15 @@ pub(super) async fn forward_with_providers(
             return Err(GatewayError::with_status(
                 503,
                 format!("模型 {model} 没有可参与转发的提供商：当前路由的参与范围将候选全部排除。{hint}"),
-            ));
+            ).with_response_status_override(ctx.error_policy.settings.final_failure_status));
         }
         if ctx.compact_routed {
             return Err(GatewayError::with_status(404, format!(
                 "压缩目标模型 {model} 已不可用，未回退默认提供商或原模型"
             )).with_code("model_not_found"));
         }
-        return Err(GatewayError::new("没有可用的提供商，无法转发"));
+        return Err(GatewayError::new("没有可用的提供商，无法转发")
+            .with_response_status_override(ctx.error_policy.settings.final_failure_status));
     }
     // ── Key 的可用提供商白名单（R9，参考 OmniProxy 的 `filterRoutesForKey`）──
     // 位置照抄 OmniProxy：**在候选链与选路之间**过滤 —— 候选链仍然是「哪些家
@@ -902,9 +905,14 @@ async fn attempt_queue(
             &conv_key, &ctx.routing, connections, ctx.telemetry,
         ).await {
             Ok(target) => target,
-            Err(error) => {
+            Err(mut error) => {
                 if let Some(snapshot) = error.route_snapshot() {
                     ctx.telemetry.set_route_decision(snapshot.clone());
+                }
+                if matches!(error.code.as_deref(), Some("route_empty" | "routing_cooldown" | "account_cooling_down"))
+                    || (error.status_code == 503 && error.code.is_none())
+                {
+                    error.set_response_status_override(ctx.error_policy.settings.final_failure_status);
                 }
                 return Err(error);
             }
@@ -1135,7 +1143,7 @@ async fn attempt_queue(
             return Err(GatewayError::with_status(
                 503,
                 "没有可用账号，无账号可转发：请在账号页添加并启用账号",
-            ));
+            ).with_response_status_override(ctx.error_policy.settings.final_failure_status));
         }
         let mut session = match rotate::session_for(service, provider_id, target.account_id.as_deref()).await {
             Ok(session) => session,
