@@ -232,7 +232,7 @@ function main() {
   console.log('\n✅ 主程序发版准备完成！下一步提醒：')
   console.log(`  1. 请编写/确认更新日志草稿：docs/release-notes/${targetVersion}.md（若改动了安装参数/包名，同步检查 docs/install*.md 六份与 README*.md）`)
   if (lastTag) {
-    console.log(`  2. 核对自 ${lastTag} 起的改动并由用户逐条确认版本号与更新日志后再提交/打 tag v${targetVersion}。`)
+    console.log(`  2. 核对自 ${lastTag} 起的改动，按本仓库 release-flow 处理发布授权后提交并打 tag v${targetVersion}。`)
   }
   console.log('  3. 提交时避免 git add . 把 .antigravitycli/ 等本地目录带入，可用：git add -- package.json desktop-tauri')
 }

@@ -9,6 +9,8 @@ description: Agent2API（workbuddy）仓库的协作与发版规范 —— 分�
 
 ## 0. 两条人工红线（必须停下等确认）
 
+本节适用于上游仓库的发布流程。`qdog2012/Agent2API` 的发版授权以 §0.1 为准。
+
 下列两件事**必须由人先审过、明确点头**，代理才能继续；可以准备草稿、可以列依据，不能自己拍板往下走：
 
 1. **发版**：进入发版流程（改版本号、建发布提交、推 main / beta、打 tag、挂 Release）之前，先把版本号与「这次要发什么」讲清楚，等用户确认。**未经确认不得推任何分支或 tag** —— tag 一旦推出去就会触发构建、产出公开的安装包与镜像，收不回来。
@@ -22,8 +24,8 @@ description: Agent2API（workbuddy）仓库的协作与发版规范 —— 分�
 
 - `main` 专用于同步上游 `aimod-cc/Agent2API`。`mymain` 用于日常开发、PR、正式版、beta 版和更新验证。
 - 每次发版先获取 `aimod-cc/Agent2API` 最新的 `main`，将本地 `main` 同步到该提交，再将 `main` 合并到 `mymain`。在 `mymain` 解决冲突，核对上游提交已包含在 `mymain` 中，再按合并后的代码拟定版本号和发布日志。
-- 用户确认版本号和发布日志后，在 `mymain` 同步版本号、运行测试并构建约定的安装包。发布提交与 GitHub Release 使用同一份已确认的日志。
-- 为 Docker 面板发版时，从发布提交分别运行 `bash scripts/package-linux-update.sh amd64` 和 `bash scripts/package-linux-update.sh arm64`，将两份 Linux 服务端包及各自的 `.sha256` 上传到本仓库 Release。核对 GitHub Release API 的资产状态、体积和 `sha256:` 摘要后公开。
+- 用户明确要求发布本仓库版本时，即可按本节直接执行。按用户指定的版本号发布，未指定时按 §4 递增。确定本次发布范围和日志，在 `mymain` 同步版本号、运行测试并构建约定的安装包，无需就版本号或日志再征求确认。发布提交与 GitHub Release 使用同一份日志。
+- 本仓库今后的 Linux 服务端发版只构建和发布 `amd64` 包。从发布提交运行 `bash scripts/package-linux-update.sh amd64`，将 `agent2api-server-linux-amd64.tar.gz` 及其 `.sha256` 上传到本仓库 Release。核对 GitHub Release API 的资产状态、体积和 `sha256:` 摘要后公开。
 - 推送 `mymain`，以该分支的发布提交为目标创建版本 tag 和 GitHub Release。先上传并核对约定的文件，再公开 Release。
 - 发布后，核对 tag 指向 `mymain` 的发布提交。使用隔离的旧版实例验证更新检查返回新版本和本仓库发布页，用当前版本号验证同一发布不会再次提示更新。
 - Docker 更新验收在支持 GitHub 下载的旧容器中完成。通过面板下载后点击「安装并重启」，核对容器 ID、`/data` 挂载和启动后的服务端版本。

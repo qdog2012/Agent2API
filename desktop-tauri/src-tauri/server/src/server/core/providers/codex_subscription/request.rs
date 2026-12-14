@@ -390,15 +390,21 @@ fn normalize_reasoning(
             .as_object_mut()
             .ok_or_else(|| GatewayError::bad_request("Codex reasoning 必须是对象"))?;
         if let Some(value) = fields.get("effort").and_then(Value::as_str) {
-            let value = if value == "ultra" { "max" } else { value }.to_string();
+            let (catalog_effort, wire_effort) = match value {
+                "ultra" => ("max", "max"),
+                // Codex 的模型目录声明 persistent，Responses 请求使用 disabled。
+                "persistent" | "disabled" => ("persistent", "disabled"),
+                value => (value, value),
+            };
             if let Some(levels) = catalog
                 .and_then(|catalog| catalog.get("supported_reasoning_levels"))
                 .and_then(Value::as_array)
             {
                 if !levels.is_empty()
-                    && !levels
-                        .iter()
-                        .any(|entry| account::text(entry, &["effort"]) == value)
+                    && !levels.iter().any(|entry| {
+                        let listed = account::text(entry, &["effort"]);
+                        listed == catalog_effort || listed == wire_effort
+                    })
                 {
                     return Err(GatewayError::bad_request(
                         "这个 Codex 账号不支持所选思考等级，请换用相应套餐或调整等级",
@@ -406,8 +412,9 @@ fn normalize_reasoning(
                     .with_code("account_model_unavailable"));
                 }
             }
-            fields.insert("effort".into(), json!(value));
-            effort = Some(value);
+            let wire_effort = wire_effort.to_string();
+            fields.insert("effort".into(), json!(wire_effort));
+            effort = Some(wire_effort);
         }
         if effort.as_deref() != Some("none") {
             fields
@@ -678,6 +685,27 @@ mod tests {
             })],
         );
         identity
+    }
+
+    #[test]
+    fn codex_persistent_reasoning_uses_wire_effort_and_respects_catalog() {
+        let catalog = json!({ "supported_reasoning_levels": [
+            { "effort": "high" }, { "effort": "max" }, { "effort": "persistent" }
+        ] });
+        let fixed_levels = json!({ "supported_reasoning_levels": [{ "effort": "max" }] });
+        for effort in ["persistent", "disabled"] {
+            let mut body = Map::from_iter([(
+                "reasoning".to_string(),
+                json!({ "effort": effort, "context": "all_turns" }),
+            )]);
+            let error = normalize_reasoning(&mut body, Some(&fixed_levels)).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("account_model_unavailable"));
+
+            let applied = normalize_reasoning(&mut body, Some(&catalog)).unwrap();
+            assert_eq!(applied.as_deref(), Some("disabled"));
+            assert_eq!(body["reasoning"]["effort"], json!("disabled"));
+            assert_eq!(body["reasoning"]["context"], json!("all_turns"));
+        }
     }
 
     #[test]
