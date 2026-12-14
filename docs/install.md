@@ -131,7 +131,7 @@ journalctl -u agent2api -f
 >
 > 早期以隔离账号 `agent2api` 安装的机器，面板仍可正常一键更新；若需自动迁移到当前登录账号以解锁远程客户端功能，下载新版服务端包后在解压目录执行一次 `sudo bash install.sh --upgrade` 即可（保留全部账号与配置）。非官方受管的自定义服务账号或安装路径不会被脚本强行改写，继续使用原部署方式升级。`AGENT2API_SYSTEMD_UPDATE=0` 可关闭面板入口；停用 `agent2api-updater.socket` 可停用升级组件。`AGENT2API_SELF_UPDATE` 仍为 Docker 专用，不要在裸机开启。
 >
-> 更新组件通过本机 socket 工作，不开放网络端口。发布策略与校验信息只从官网取得；独立校验需要代理时，可在 `/etc/agent2api/updater.env` 设置 `HTTPS_PROXY`。替换失败会还原；新版启动未确认成功时保留 `/opt/agent2api/.before-update-*` 恢复文件并报告失败，不自动回退数据库。
+> 更新组件通过本机 socket 工作，不开放网络端口。本仓库的升级组件会从 GitHub Releases 独立核对版本、架构、包大小和 SHA-256。独立校验需要代理时，可在 `/etc/agent2api/updater.env` 设置 `HTTPS_PROXY`。替换失败会还原；新版启动未确认成功时保留 `/opt/agent2api/.before-update-*` 恢复文件并报告失败，不自动回退数据库。
 
 ### 装完之后
 

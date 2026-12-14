@@ -1,11 +1,11 @@
-//! 升级程序独立读取官网发布策略，不信任网关传入的仓库或校验值。
+//! 升级程序独立向构建时配置的发布源获取校验信息。
 
 use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::Value;
 
-use crate::server::core::update::{integrity, version, website, UpdateError, MAX_INSTALLER_BYTES};
+use crate::server::core::update::{integrity, version, website, UpdateError};
 
 pub(super) struct VerifiedRelease {
     pub sha256: String,
@@ -36,6 +36,15 @@ async fn fetch(tag: &str) -> Result<VerifiedRelease, UpdateError> {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("agent2api-service-updater")
         .build().map_err(|error| UpdateError::new(error.to_string()))?;
+    let expected_tag = format!("v{tag}");
+    let name = version::server_bundle_name().ok_or_else(|| UpdateError::new("当前架构没有服务端包"))?;
+    // 本仓库的 GitHub Releases 提供 Linux 包，Windows 服务继续使用官网发布源。
+    if let Some(repository) = version::GITHUB_UPDATE_REPO.filter(|_| cfg!(target_os = "linux")) {
+        let url = format!("{}/tags/{expected_tag}", version::app_releases_api(repository));
+        let release: Value = serde_json::from_slice(&get(&client, &url, 2 * 1024 * 1024).await?)
+            .map_err(|_| UpdateError::new("GitHub 发布信息格式异常"))?;
+        return verify_release(&release, repository, &expected_tag, &name, true);
+    }
     let fallback_index_url = format!("{}/app.json", website::API_BASE);
     let index_bytes = get_with_fallback(&client, website::CDN_APP_INDEX_URL, &fallback_index_url, 64 * 1024).await?;
     let index: Value = serde_json::from_slice(&index_bytes)
@@ -44,7 +53,6 @@ async fn fetch(tag: &str) -> Result<VerifiedRelease, UpdateError> {
     let repository = index["app"]["repo"].as_str()
         .ok_or_else(|| UpdateError::new("官网更新索引缺少仓库"))?;
     if !valid_repo(repository) { return Err(UpdateError::new("官网更新索引的仓库标识无效")); }
-    let expected_tag = format!("v{tag}");
     let mut matched_release: Option<Value> = None;
     if let Ok(feed_bytes) = get(&client, website::CDN_RELEASES_URL, 4 * 1024 * 1024).await {
         if let Ok(feed) = serde_json::from_slice::<Value>(&feed_bytes) {
@@ -68,20 +76,31 @@ async fn fetch(tag: &str) -> Result<VerifiedRelease, UpdateError> {
                 .map_err(|_| UpdateError::new("官网发布信息格式异常"))?
         }
     };
-    if release["draft"] == true || release["tag_name"].as_str() != Some(expected_tag.as_str()) {
-        return Err(UpdateError::new("官网发布版本与待安装版本不符"));
+    verify_release(&release, repository, &expected_tag, &name, false)
+}
+
+fn verify_release(
+    release: &Value,
+    repository: &str,
+    expected_tag: &str,
+    name: &str,
+    github: bool,
+) -> Result<VerifiedRelease, UpdateError> {
+    if release["tag_name"].as_str() != Some(expected_tag)
+        || release["draft"] == true
+        || (github && release["draft"] != false)
+    {
+        return Err(UpdateError::new("发布版本与待安装版本不符"));
     }
-    let name = version::server_bundle_name().ok_or_else(|| UpdateError::new("当前架构没有服务端包"))?;
-    let asset = release["assets"].as_array().and_then(|items| items.iter().find(|item| item["name"] == name))
-        .ok_or_else(|| UpdateError::new("官网发布没有对应架构的服务端更新包"))?;
-    let actual_url = asset["browser_download_url"].as_str().unwrap_or("");
-    if !website::installer_url(actual_url, repository, &expected_tag, &name) {
-        return Err(UpdateError::new("官网更新包地址与版本不匹配"));
+    let asset = release["assets"].as_array().and_then(|items| {
+        items.iter().find(|item| item["name"] == name && (!github || item["state"] == "uploaded"))
+    }).ok_or_else(|| UpdateError::new("该发布没有对应架构的服务端更新包"))?;
+    let url = asset["browser_download_url"].as_str().unwrap_or("");
+    if !website::installer_url(url, repository, expected_tag, name) {
+        return Err(UpdateError::new("发布包地址与待安装版本不匹配"));
     }
-    let size = asset["size"].as_u64().filter(|size| *size > 0 && *size <= MAX_INSTALLER_BYTES)
-        .ok_or_else(|| UpdateError::new("官网更新包大小异常"))?;
-    let sha256 = asset["digest"].as_str().and_then(integrity::parse_digest)
-        .ok_or_else(|| UpdateError::new("未取得官网校验值，未修改现有程序；请稍后重试"))?;
+    let (sha256, size) = integrity::asset_digest(asset)
+        .ok_or_else(|| UpdateError::new("发布包缺少有效的 SHA-256 摘要或大小"))?;
     Ok(VerifiedRelease { sha256, size })
 }
 
@@ -92,18 +111,64 @@ fn valid_repo(value: &str) -> bool {
 }
 
 async fn get(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>, UpdateError> {
-    if !website::api_url(url) { return Err(UpdateError::new("升级校验只能访问官网")); }
+    if !website::api_url(url) && !website::github_release_api_url(url) {
+        return Err(UpdateError::new("升级校验地址不属于受信的发布源"));
+    }
     let response = client.get(url).send().await
-        .map_err(|error| UpdateError::new(format!("官网校验请求失败：{error}")))?;
+        .map_err(|error| UpdateError::new(format!("发布源校验请求失败：{error}")))?;
     if !response.status().is_success() {
-        return Err(UpdateError::new(format!("官网校验返回 HTTP {}，现有程序未修改", response.status().as_u16())));
+        return Err(UpdateError::new(format!("发布源校验返回 HTTP {}", response.status().as_u16())));
     }
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| UpdateError::new(error.to_string()))?;
-        if bytes.len().saturating_add(chunk.len()) > limit { return Err(UpdateError::new("官网校验响应过大")); }
+        if bytes.len().saturating_add(chunk.len()) > limit { return Err(UpdateError::new("发布源校验响应过大")); }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn github_service_bundle_must_match_published_tag_architecture_and_digest() {
+        let Some(repository) = version::GITHUB_UPDATE_REPO else { return; };
+        let name = "agent2api-server-linux-amd64.tar.gz";
+        let tag = "v3.6.12";
+        let hash = "ab".repeat(32);
+        let release = json!({
+            "draft": false,
+            "tag_name": tag,
+            "assets": [{
+                "name": name,
+                "state": "uploaded",
+                "browser_download_url": format!("https://github.com/{repository}/releases/download/{tag}/{name}"),
+                "size": 12345,
+                "digest": format!("sha256:{hash}"),
+            }],
+        });
+        let verified = verify_release(&release, repository, tag, name, true).unwrap();
+        assert_eq!(verified.size, 12345);
+        assert_eq!(verified.sha256, hash);
+        assert!(verify_release(&release, repository, "v3.6.13", name, true).is_err());
+        assert!(verify_release(&release, repository, tag, "agent2api-server-linux-arm64.tar.gz", true).is_err());
+
+        let mut wrong_repository = release.clone();
+        wrong_repository["assets"][0]["browser_download_url"] =
+            json!(format!("https://github.com/other/Agent2API/releases/download/{tag}/{name}"));
+        assert!(verify_release(&wrong_repository, repository, tag, name, true).is_err());
+
+        let mut draft = release.clone();
+        draft["draft"] = json!(true);
+        assert!(verify_release(&draft, repository, tag, name, true).is_err());
+
+        let mut unverified = release;
+        unverified["assets"][0]["digest"] = Value::Null;
+        assert!(verify_release(&unverified, repository, tag, name, true).is_err());
+    }
 }

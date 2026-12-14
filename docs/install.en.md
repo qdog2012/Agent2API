@@ -124,7 +124,7 @@ Launch at boot, automatic restart after a crash (`Restart=always`) and graceful 
 >
 > Legacy installations using the isolated `agent2api` account can still use one-click updates; to migrate automatically to your current login account and unlock remote client features, download a new server package and run `sudo bash install.sh --upgrade` once from the extracted directory (all accounts and settings are preserved). Unmanaged custom service accounts or paths are not overwritten; keep using your existing deployment procedure. Set `AGENT2API_SYSTEMD_UPDATE=0` to hide the panel entry, or disable `agent2api-updater.socket` to disable the helper. `AGENT2API_SELF_UPDATE` remains Docker-only; do not enable it on bare metal.
 >
-> The helper uses a local socket, not a network port. Release policies and checksums come only from the official website. Set `HTTPS_PROXY` in `/etc/agent2api/updater.env` if independent verification needs a proxy. Replacement failures restore the old files. If the new service cannot be confirmed ready, recovery files remain in `/opt/agent2api/.before-update-*` and failure is reported; the database is never rolled back automatically.
+> The helper uses a local socket, not a network port. For this repository, the helper independently verifies the version, architecture, file size, and SHA-256 against GitHub Releases. Set `HTTPS_PROXY` in `/etc/agent2api/updater.env` if independent verification needs a proxy. Replacement failures restore the old files. If the new service cannot be confirmed ready, recovery files remain in `/opt/agent2api/.before-update-*` and failure is reported; the database is never rolled back automatically.
 
 ### After installing
 

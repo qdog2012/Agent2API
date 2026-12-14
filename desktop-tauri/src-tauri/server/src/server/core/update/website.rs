@@ -118,7 +118,7 @@ fn valid_release_tag(tag: &str) -> bool {
         && super::version::compare_versions(tag, tag) == Some(0)
 }
 
-/// GitHub only supplies this fork's Linux container bundles.
+/// GitHub supplies this fork's Linux server bundles.
 pub(super) fn github_server_bundle(value: &str) -> Option<(String, String)> {
     let repository = super::GITHUB_UPDATE_REPO?;
     let url = url::Url::parse(value).ok()?;

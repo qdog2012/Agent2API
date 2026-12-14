@@ -124,7 +124,7 @@ journalctl -u agent2api -f
 >
 > 이전 격리 계정 `agent2api`로 설치된 환경에서도 패널 원클릭 업데이트는 정상 동작합니다. 원격 클라이언트 기능을 쓰기 위해 현재 로그인 계정으로 자동 전환하려면 새 서버 패키지를 받아 `sudo bash install.sh --upgrade`를 한 번 실행하세요(모든 계정과 설정이 유지됩니다). 공식 관리 대상이 아닌 사용자 지정 서비스 계정이나 경로는 덮어쓰지 않으므로 기존 배포 절차를 사용하세요. `AGENT2API_SYSTEMD_UPDATE=0`으로 패널 기능을 끄거나 `agent2api-updater.socket`을 비활성화해 업데이트 구성 요소를 끌 수 있습니다. `AGENT2API_SELF_UPDATE`는 여전히 Docker 전용입니다.
 >
-> 업데이트 프로그램은 로컬 socket을 사용하며 네트워크 포트를 열지 않습니다. 출시 정책과 검증 정보는 공식 웹사이트에서만 가져옵니다. 독립 검증에 프록시가 필요하면 `/etc/agent2api/updater.env`에 `HTTPS_PROXY`를 설정할 수 있습니다. 교체 실패 시 이전 파일을 복구합니다. 새 서비스 시작을 확인하지 못하면 `/opt/agent2api/.before-update-*`에 복구 파일을 남기고 실패를 알리며 데이터베이스를 자동으로 되돌리지 않습니다.
+> 업데이트 프로그램은 로컬 socket을 사용하며 네트워크 포트를 열지 않습니다. 이 저장소의 업데이트 프로그램은 GitHub Releases를 기준으로 버전, 아키텍처, 파일 크기 및 SHA-256을 독립적으로 검증합니다. 독립 검증에 프록시가 필요하면 `/etc/agent2api/updater.env`에 `HTTPS_PROXY`를 설정할 수 있습니다. 교체 실패 시 이전 파일을 복구합니다. 새 서비스 시작을 확인하지 못하면 `/opt/agent2api/.before-update-*`에 복구 파일을 남기고 실패를 알리며 데이터베이스를 자동으로 되돌리지 않습니다.
 
 ### 설치 후
 

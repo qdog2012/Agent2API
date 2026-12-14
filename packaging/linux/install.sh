@@ -399,7 +399,7 @@ configure_updater() {
   chown root:"$unit_group" "$state_dir/ready.json" || return 1
   chmod 0660 "$state_dir/ready.json" || return 1
   if [ ! -e "$CONF_DIR/updater.env" ]; then
-    printf '# 更新只通过官网获取；需要代理时可在此配置 HTTPS_PROXY。\n' > "$CONF_DIR/updater.env" || return 1
+    printf '# 升级组件独立核验发布信息，需要代理时可在此配置 HTTPS_PROXY。\n' > "$CONF_DIR/updater.env" || return 1
     chmod 0600 "$CONF_DIR/updater.env" || return 1
   fi
   cat > /etc/systemd/system/agent2api-updater.socket <<EOF || return 1

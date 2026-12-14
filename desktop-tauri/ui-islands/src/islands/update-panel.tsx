@@ -987,6 +987,10 @@ async function downloadOrCancel(): Promise<void> {
     return
   }
   if (isServiceUpdate(current.info) && current.info) {
+    if (!downloadAsset(current.info)?.url) {
+      await openExternal(updatePageUrl(current.info.pageUrl))
+      return
+    }
     busy = true
     publish({ actionBusy: true })
     try { await startServiceUpdate(current.info, acceptServiceProgress) }

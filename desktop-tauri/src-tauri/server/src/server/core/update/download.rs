@@ -58,11 +58,13 @@ impl UpdateManager {
             return Ok(task.to_json());
         }
         let target = if let Some((tag, bundle)) = website::github_server_bundle(url) {
-            if systemd || !super::selfupdate::supported()
-                || super::selfupdate::bundle_name().as_deref() != Some(bundle.as_str())
+            if !systemd && !super::selfupdate::supported() {
+                return Err(UpdateError::with_status(400, "当前部署不支持从 GitHub 自动安装服务端更新包"));
+            }
+            if super::server_bundle_name().as_deref() != Some(bundle.as_str())
                 || (!name.is_empty() && name != bundle)
             {
-                return Err(UpdateError::with_status(400, "更新包与当前容器不匹配"));
+                return Err(UpdateError::with_status(400, "更新包与当前服务端架构不匹配"));
             }
             let selected = self.lock().latest.as_ref().is_some_and(|release| {
                 release["serverBundle"]["url"].as_str() == Some(url)
@@ -72,7 +74,7 @@ impl UpdateManager {
                     })
             });
             if !selected {
-                return Err(UpdateError::with_status(400, "请先检查当前容器的可用更新"));
+                return Err(UpdateError::with_status(400, "请先检查当前服务端的可用更新"));
             }
             url::Url::parse(url).map_err(|_| UpdateError::with_status(400, "下载地址不是合法 URL"))?
         } else {

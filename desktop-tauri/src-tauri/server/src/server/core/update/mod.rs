@@ -255,20 +255,20 @@ impl UpdateManager {
             .and_then(|value| value.get("asset"))
             .filter(|value| value.get("url").and_then(Value::as_str).is_some_and(website::download_url))
             .cloned();
-        // 容器内更新包与它的 .sha256 伴随文件（非 Linux、或该发布没挂这两个
-        // 资产时都是 None —— 面板据此退回「手动升级命令」的提示）
+        // 服务端包也用于手动升级。自动安装能力由 updateCapability 单独声明。
         let downloadable = |value: Option<&Value>| -> Option<Value> {
             value
                 .filter(|item| item.get("url").and_then(Value::as_str).is_some_and(website::download_url))
                 .cloned()
         };
         let container_update = selfupdate::supported();
+        let capability = capabilities::current();
         let server_bundle = latest.as_ref().and_then(|value| value.get("serverBundle"));
         let server_asset = downloadable(server_bundle).or_else(|| {
             server_bundle.filter(|asset| {
-                container_update && asset["url"].as_str().is_some_and(|url| {
+                capability.package_kind == "server" && asset["url"].as_str().is_some_and(|url| {
                     website::github_server_bundle(url).is_some_and(|(_, name)| {
-                        selfupdate::bundle_name().as_deref() == Some(name.as_str())
+                        version::server_bundle_name().as_deref() == Some(name.as_str())
                     })
                 })
             }).cloned()
@@ -299,7 +299,6 @@ impl UpdateManager {
             "expectedSuffixes": version::installer_suffixes(),
             "expectedName": version::server_bundle_name(),
         });
-        let capability = capabilities::current();
         let systemd_task = (capability.deployment == "systemd").then(systemd::status).flatten();
         let service_task = if capability.deployment == "windows-service" {
             windows_service::status()
