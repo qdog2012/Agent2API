@@ -50,7 +50,9 @@ services:
       AGENT2API_PANEL_PORT: ${AGENT2API_PANEL_PORT:-}
       # 登录页人机验证组件环境变量，默认为1开启，0为关闭
       AGENT2API_CAPTCHA_ENABLED: ${AGENT2API_CAPTCHA_ENABLED:-1}
-      # 可选：AGENT2API_VERBOSE / AGENT2API_ALLOW_NO_KEY / AGENT2API_PROXY_PORT
+      # 可选：AGENT2API_VERBOSE / AGENT2API_ALLOW_NO_KEY / AGENT2API_PROXY_PORT / AGENT2API_TRUSTED_PROXIES
+      # 可信反代白名单（逗号分隔 CIDR，如 "127.0.0.1/32,172.16.0.0/12"）；默认不启用，不信任转发头
+      # AGENT2API_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12"
       # 面板在线更新默认开启。重建时沿用数据卷即可加载已更新的版本，见 docs/install.md。
       AGENT2API_SELF_UPDATE: ${AGENT2API_SELF_UPDATE:-1}
       # 可选：两处常驻内存图片缓存的上限（MiB），默认各 128。小内存机器可调小；
