@@ -19,6 +19,7 @@ fn condition(id: &str, models: &[&str]) -> Condition {
         comparison: Comparison::Lte,
         threshold: 10.0,
         window: None,
+        schedule: None,
     }
 }
 
@@ -182,6 +183,7 @@ fn local_condition(metric: Metric, threshold: f64, models: &[&str], join: Join) 
         comparison: Comparison::Gte,
         threshold,
         window: Some(Window { reset: Reset::Fixed, seconds: 60, ..Default::default() }),
+        schedule: None,
     }
 }
 
@@ -195,6 +197,7 @@ fn balance_condition(source_id: &str, models: &[&str], join: Join) -> Condition 
         comparison: Comparison::Lte,
         threshold: 0.0,
         window: None,
+        schedule: None,
     }
 }
 
@@ -487,7 +490,7 @@ fn fallback_remaining_covers_dumate_legacy_shape_without_affecting_explicit_null
     let account = json!({"id": "dumate-1", "provider": "dumate"});
     let default_cond = Condition {
         join: Join::Or, source_id: "account".into(), source: None, models: vec![],
-        metric: Metric::Remaining, comparison: Comparison::Lt, threshold: 6000.0, window: None,
+        metric: Metric::Remaining, comparison: Comparison::Lt, threshold: 6000.0, window: None, schedule: None,
     };
     let reading = read(&account, &default_cond, &facts_map, &counter::Facts::new(), 1000);
     assert!(reading.known);
@@ -511,4 +514,184 @@ fn fallback_remaining_covers_dumate_legacy_shape_without_affecting_explicit_null
         }]
     });
     assert_eq!(usage_records::extract_remaining(&rolling_window), (None, false));
+}
+
+#[test]
+fn time_window_skip_and_deprioritize_work_and_are_not_exempt_on_free_models() {
+    // 2026-06-08 is Monday. 10:00 UTC+8 = 02:00 UTC
+    let mon_10_00_bj = chrono::DateTime::parse_from_rfc3339("2026-06-08T10:00:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let mon_12_00_bj = chrono::DateTime::parse_from_rfc3339("2026-06-08T12:00:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let mon_15_00_bj = chrono::DateTime::parse_from_rfc3339("2026-06-08T15:00:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+
+    let cond = Condition {
+        join: Join::Or,
+        source_id: "schedule".into(),
+        source: None,
+        models: vec![],
+        metric: Metric::TimeWindow,
+        comparison: Comparison::Gte,
+        threshold: 0.0,
+        window: None,
+        schedule: Some(TimeSchedule {
+            mode: TimeScheduleMode::Exclude,
+            days: vec![1, 2, 3, 4, 5],
+            ranges: vec![TimeRange {
+                start: "09:00".into(),
+                end: "12:00".into(),
+            }],
+            utc_offset_minutes: Some(480),
+        }),
+    };
+
+    // Skip action
+    let skip_account = account_with_groups(vec![group(vec![cond.clone()])]);
+    let is_free = |_: &str, model: &str| model.eq_ignore_ascii_case("free-a");
+
+    // 10:00 hits (even for free models) and returns custom reason + exact 12:00 reset_at
+    let info = action_info_with_lookup(
+        &skip_account,
+        "free-a",
+        Action::Skip,
+        &sources::Facts::new(),
+        &counter::Facts::new(),
+        mon_10_00_bj,
+        is_free,
+    );
+    assert!(info.is_some());
+    let (reason, reset_at) = info.unwrap();
+    assert!(reason.contains("限制时段"), "reason={reason}");
+    assert_eq!(reset_at, mon_12_00_bj);
+
+    // 15:00 does not hit
+    assert!(action_info_with_lookup(
+        &skip_account,
+        "paid-b",
+        Action::Skip,
+        &sources::Facts::new(),
+        &counter::Facts::new(),
+        mon_15_00_bj,
+        is_free,
+    )
+    .is_none());
+
+    // Deprioritize action does NOT block Skip, only hits Deprioritize
+    let mut dep_group = group(vec![cond]);
+    dep_group.action = Action::Deprioritize;
+    let dep_account = account_with_groups(vec![dep_group]);
+    assert!(action_info_with_lookup(
+        &dep_account,
+        "paid-b",
+        Action::Skip,
+        &sources::Facts::new(),
+        &counter::Facts::new(),
+        mon_10_00_bj,
+        is_free,
+    )
+    .is_none());
+    let dep_info = action_info_with_lookup(
+        &dep_account,
+        "paid-b",
+        Action::Deprioritize,
+        &sources::Facts::new(),
+        &counter::Facts::new(),
+        mon_10_00_bj,
+        is_free,
+    );
+    assert!(dep_info.is_some());
+    assert_eq!(dep_info.unwrap().1, mon_12_00_bj);
+}
+
+#[test]
+fn time_window_group_normalization_validates_schedule() {
+    let valid = json!([{
+        "enabled": true,
+        "action": "deprioritize",
+        "target": "models",
+        "conditions": [{
+            "sourceId": "schedule",
+            "metric": "time_window",
+            "schedule": {
+                "mode": "exclude",
+                "days": [1, 2, 3, 4, 5],
+                "ranges": [{"start": "09:00", "end": "18:00"}],
+                "utcOffsetMinutes": 480
+            }
+        }]
+    }]);
+    let normalized = groups::normalize_groups(&valid).unwrap();
+    assert_eq!(normalized.len(), 1);
+    assert_eq!(normalized[0].action, Action::Deprioritize);
+    assert_eq!(normalized[0].conditions[0].metric, Metric::TimeWindow);
+
+    // Empty ranges must be rejected
+    let mut bad = valid.clone();
+    bad[0]["conditions"][0]["schedule"]["ranges"] = json!([]);
+    assert!(groups::normalize_groups(&bad).is_err());
+
+    // Equal start and end must be rejected
+    let mut bad2 = valid;
+    bad2[0]["conditions"][0]["schedule"]["ranges"] = json!([{"start": "09:00", "end": "09:00"}]);
+    assert!(groups::normalize_groups(&bad2).is_err());
+}
+
+#[test]
+fn legacy_script_window_source_id_falls_back_by_unique_label() {
+    let mut saved = unit_source("window:script-0", "积分", 147.0, &[]);
+    saved.label = "Credits".into();
+    saved.provider = "raccoon".into();
+    let mut cond = balance_condition("window:script-0", &[], Join::Or);
+    cond.threshold = 200.0;
+    cond.source = Some(saved);
+
+    let mut daily_pool = unit_source("window:script:Daily pool", "积分", 500.0, &[]);
+    daily_pool.label = "Daily pool".into();
+    let mut credits = unit_source("window:script:Credits", "积分", 147.0, &[]);
+    credits.label = "Credits".into();
+
+    let account = account_with_groups(vec![group(vec![cond.clone()])]);
+    let facts_with_daily = account_facts(147.0, "积分", vec![daily_pool, credits.clone()]);
+    let facts_without_daily = account_facts(147.0, "积分", vec![credits]);
+
+    for facts in [&facts_with_daily, &facts_without_daily] {
+        let reading = read(&account, &cond, facts, &counter::Facts::new(), 1_000);
+        assert!(reading.known, "legacy script-0 should resolve to window:script:Credits");
+        assert_eq!(reading.value, Some(147.0));
+        assert!(reading.hit);
+        assert!(exemptable_balance_condition(&account, &cond, facts, &reading));
+    }
+}
+
+#[test]
+fn legacy_script_window_fallback_rejects_missing_or_ambiguous_labels_and_non_legacy_ids() {
+    let mut credits_a = unit_source("window:script:Credits", "积分", 100.0, &[]);
+    credits_a.label = "Credits".into();
+    let mut credits_b = unit_source("window:script:Credits-2", "积分", 200.0, &[]);
+    credits_b.label = "Credits".into();
+
+    // Missing source snapshot label: must not guess
+    let no_label = balance_condition("window:script-0", &[], Join::Or);
+    let account = account_with_groups(vec![group(vec![no_label.clone()])]);
+    let single_facts = account_facts(100.0, "积分", vec![credits_a.clone()]);
+    assert!(!read(&account, &no_label, &single_facts, &counter::Facts::new(), 1_000).known);
+
+    // Ambiguous duplicate label: must not guess
+    let mut ambiguous_saved = unit_source("window:script-0", "积分", 100.0, &[]);
+    ambiguous_saved.label = "Credits".into();
+    let mut ambiguous = balance_condition("window:script-0", &[], Join::Or);
+    ambiguous.source = Some(ambiguous_saved);
+    let dup_facts = account_facts(100.0, "积分", vec![credits_a.clone(), credits_b]);
+    assert!(!read(&account, &ambiguous, &dup_facts, &counter::Facts::new(), 1_000).known);
+
+    // Non-legacy source_id must require exact ID match
+    let mut non_legacy_saved = unit_source("window:other:Credits", "积分", 100.0, &[]);
+    non_legacy_saved.label = "Credits".into();
+    let mut non_legacy = balance_condition("window:other:Credits", &[], Join::Or);
+    non_legacy.source = Some(non_legacy_saved);
+    assert!(!read(&account, &non_legacy, &single_facts, &counter::Facts::new(), 1_000).known);
 }

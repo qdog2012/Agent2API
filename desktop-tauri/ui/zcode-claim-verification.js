@@ -2,7 +2,7 @@
 (() => {
   const POLL_MS = 5000;
   const WATCH_POLL_MS = 400;
-  const IDLE_MS = 30000;
+  const WAKE_WINDOW_MS = 45000;
   const clientId = window.crypto?.randomUUID?.() || `claim-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let timer = 0;
   let polling = false;
@@ -13,6 +13,8 @@
   let active = null;
   let value = null;
   let pausedUntil = 0;
+  let wakeUntil = 0;
+  let wakeQueue = [];
   let unsubscribe = null;
   let watchSeq = 0;
   const watchers = new Map();
@@ -22,7 +24,7 @@
   const isZcode = provider => provider === 'zcode' || provider === 'zcode-intl';
   const hasExactWatcher = accountId => {
     if (!accountId) return false;
-    for (const watched of watchers.values()) if (watched === accountId) return true;
+    for (const watched of watchers.values()) if (watched.accountId === accountId) return true;
     return false;
   };
   const notifyWatchers = () => {
@@ -55,9 +57,30 @@
     window.dispatchEvent(new CustomEvent('zcode-claim-verification', { detail: next }));
   }
 
-  function schedule(delay) {
+  function hasWake() {
+    if (Date.now() >= wakeUntil) {
+      wakeQueue = [];
+      wakeUntil = 0;
+      return false;
+    }
+    return wakeQueue.length > 0;
+  }
+
+  function webHidden() {
+    return window.workbuddyDesktop?.platform === 'web' && document.visibilityState !== 'visible';
+  }
+
+  function shouldPoll() {
+    if (stopped) return false;
+    if (active) return true;
+    if (webHidden()) return false;
+    return watchers.size > 0 || hasWake();
+  }
+
+  function scheduleNext(delay) {
     window.clearTimeout(timer);
-    if (!stopped) timer = window.setTimeout(() => void poll(), Math.max(delay, nextPollAt - Date.now(), 0));
+    timer = 0;
+    if (shouldPoll()) timer = window.setTimeout(() => void poll(), Math.max(delay, nextPollAt - Date.now(), 0));
   }
 
   function accounts() {
@@ -174,33 +197,104 @@
 
   async function poll() {
     if (stopped) return;
-    if (polling) { schedule(watchers.size > 0 ? WATCH_POLL_MS : POLL_MS); return; }
+    const watching = watchers.size > 0;
+    const waking = !active && !watching && hasWake();
+    if (!active && !watching && !waking) {
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
+    if (!active && webHidden()) {
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
+    if (polling) { scheduleNext(watching || waking ? WATCH_POLL_MS : POLL_MS); return; }
     subscribe();
     guard();
     const bridge = window.workbuddyDesktop;
-    if (!bridge?.zcodeClaimVerification || active?.controller.signal.aborted) { schedule(IDLE_MS); return; }
-    if (active?.awaitingFollowup) { schedule(WATCH_POLL_MS); return; }
+    if (!bridge?.zcodeClaimVerification || active?.controller.signal.aborted) {
+      wakeQueue = [];
+      wakeUntil = 0;
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
+    if (active?.awaitingFollowup) { scheduleNext(WATCH_POLL_MS); return; }
     const list = accounts();
     const owned = active;
-    const watching = watchers.size > 0;
-    const watchedIds = new Set([...watchers.values()].filter(Boolean));
-    const preferred = !owned && watching && watchedIds.size > 0
-      ? list.filter(account => watchedIds.has(account.id))
-      : list;
-    const candidates = preferred.length > 0 ? preferred : list;
-    const selected = owned ? list.find(account => account.id === owned.task.accountId && account.provider === owned.task.provider)
-      : candidates[(candidates.findIndex(account => accountKey(account) === lastAccount) + 1) % Math.max(1, candidates.length)];
-    if (!selected) { schedule(watching ? WATCH_POLL_MS : IDLE_MS); return; }
-    if (!owned) lastAccount = accountKey(selected);
     polling = true;
     const epoch = generation;
     const origin = window.location.origin;
-    const selectedReady = !owned && canVerify();
-    const startedAt = performance.now();
-    const interval = !owned && watching ? WATCH_POLL_MS : POLL_MS;
-    nextPollAt = Date.now() + interval;
+    const interval = !owned && (watching || hasWake()) ? WATCH_POLL_MS : POLL_MS;
     let delay = interval;
     try {
+      let selected = null;
+      if (owned) {
+        selected = list.find(account => account.id === owned.task.accountId && account.provider === owned.task.provider);
+      } else if (watching) {
+        const watchedIds = new Set([...watchers.values()].map(item => item.accountId).filter(Boolean));
+        const watchedProviders = new Set([...watchers.values()].map(item => item.provider).filter(Boolean));
+        if (watchedIds.size === 0 && canVerify()) {
+          try {
+            const pending = await bridge.zcodeClaimVerification({ action: 'pending' });
+            if (stopped || epoch !== generation || bridge !== window.workbuddyDesktop || origin !== window.location.origin) return;
+            if (Array.isArray(pending?.targets)) {
+              const matched = pending.targets
+                .map(target => target && text(target.accountId) && providerValid(target.provider)
+                  ? list.find(account => account.id === target.accountId && account.provider === target.provider)
+                  : null)
+                .filter(Boolean);
+              selected = matched.find(account => watchedProviders.size === 0 || watchedProviders.has(account.provider)) || matched[0] || null;
+            }
+          } catch {}
+        }
+        if (!selected) {
+          const preferred = watchedIds.size > 0
+            ? list.filter(account => watchedIds.has(account.id))
+            : watchedProviders.size > 0
+              ? list.filter(account => watchedProviders.has(account.provider))
+              : list;
+          const candidates = preferred.length > 0 ? preferred : list;
+          selected = candidates[(candidates.findIndex(account => accountKey(account) === lastAccount) + 1) % Math.max(1, candidates.length)];
+          if (selected) lastAccount = accountKey(selected);
+        }
+      } else if (waking) {
+        if (canVerify()) {
+          try {
+            const pending = await bridge.zcodeClaimVerification({ action: 'pending' });
+            if (stopped || epoch !== generation || bridge !== window.workbuddyDesktop || origin !== window.location.origin) return;
+            if (Array.isArray(pending?.targets)) {
+              for (const target of pending.targets) {
+                if (!target || !text(target.accountId) || !providerValid(target.provider)) continue;
+                const match = list.find(account => account.id === target.accountId && account.provider === target.provider);
+                if (match) {
+                  selected = match;
+                  break;
+                }
+              }
+            }
+          } catch {}
+        }
+        if (!selected) {
+          while (wakeQueue.length > 0) {
+            const target = wakeQueue.shift();
+            const match = list.find(account => account.id === target.id && account.provider === target.provider);
+            if (match) {
+              selected = match;
+              break;
+            }
+          }
+          if (!hasWake() && !selected) wakeUntil = 0;
+        }
+      }
+      if (!selected) {
+        delay = watching || hasWake() ? WATCH_POLL_MS : POLL_MS;
+        return;
+      }
+      const selectedReady = !owned && canVerify();
+      const startedAt = performance.now();
+      nextPollAt = Date.now() + interval;
       const result = await bridge.zcodeClaimVerification({ action: 'poll', provider: selected.provider,
         accountId: selected.id, clientId, ready: selectedReady });
       if (stopped || epoch !== generation || bridge !== window.workbuddyDesktop || origin !== window.location.origin) return;
@@ -227,14 +321,14 @@
         }
         return;
       }
-      if (result?.supported === false) { delay = list.length > 1 || watching ? interval : IDLE_MS; return; }
+      if (result?.supported === false) { delay = watching || hasWake() ? WATCH_POLL_MS : POLL_MS; return; }
       if (!active && result?.task && selectedReady && canVerify()) void verify(taskOf(result.task, selected), bridge, epoch, startedAt);
     } catch {
       // 不重试领取或回传票据；下一拍只发新的只读账号轮询。
-      delay = active || watching ? interval : IDLE_MS;
+      delay = active || watching || hasWake() ? interval : POLL_MS;
     } finally {
       polling = false;
-      if (epoch === generation) schedule(delay);
+      if (epoch === generation) scheduleNext(delay);
     }
   }
 
@@ -391,16 +485,40 @@
     } finally {
       window.clearTimeout(timeout);
       if (active === flow) { active = null; publish(null); }
-      if (epoch === generation) schedule(watchers.size > 0 ? WATCH_POLL_MS : POLL_MS);
+      if (epoch === generation) scheduleNext(watchers.size > 0 || hasWake() ? WATCH_POLL_MS : POLL_MS);
     }
   }
 
-  function watch(accountId = '') {
+  function wake(targets) {
+    if (stopped || !window.workbuddyDesktop?.zcodeClaimVerification) return;
+    wakeUntil = Math.max(wakeUntil, Date.now() + WAKE_WINDOW_MS);
+    const seen = new Set(wakeQueue.map(accountKey));
+    const candidates = Array.isArray(targets) && targets.length > 0
+      ? targets
+          .filter(target => target && text(target.accountId) && providerValid(target.provider))
+          .map(target => ({ id: target.accountId.trim(), provider: target.provider }))
+      : accounts().map(account => ({ id: account.id, provider: account.provider }));
+    for (const candidate of candidates) {
+      const key = accountKey(candidate);
+      if (!seen.has(key)) {
+        seen.add(key);
+        wakeQueue.push(candidate);
+      }
+    }
+    if (!active && watchers.size === 0 && wakeQueue.length === 0) return;
+    nextPollAt = 0;
+    scheduleNext(0);
+  }
+
+  function watch(accountId = '', provider = '') {
     const token = ++watchSeq;
-    watchers.set(token, typeof accountId === 'string' ? accountId.trim() : '');
+    watchers.set(token, {
+      accountId: typeof accountId === 'string' ? accountId.trim() : '',
+      provider: typeof provider === 'string' ? provider.trim() : '',
+    });
     pausedUntil = 0;
     nextPollAt = 0;
-    if (!stopped) schedule(0);
+    if (!stopped) scheduleNext(0);
     return () => {
       watchers.delete(token);
       notifyWatchers();
@@ -414,13 +532,16 @@
   function start() {
     stopped = false;
     subscribe();
-    schedule(1000);
+    scheduleNext(0);
   }
 
   function stop() {
     stopped = true;
     generation++;
     window.clearTimeout(timer);
+    timer = 0;
+    wakeQueue = [];
+    wakeUntil = 0;
     watchers.clear();
     notifyWatchers();
     const flow = active;
@@ -430,11 +551,11 @@
     unsubscribe = null;
   }
 
-  window.wbZcodeClaimVerification = { cancel, status: () => value, watch };
-  window.addEventListener('wb:app-ready', () => { subscribe(); if (!stopped) schedule(0); });
+  window.wbZcodeClaimVerification = { cancel, status: () => value, watch, wake };
+  window.addEventListener('wb:app-ready', () => { subscribe(); scheduleNext(0); });
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', start);
-  window.addEventListener('visibilitychange', () => { if (!stopped) { guard(); schedule(0); } });
+  window.addEventListener('visibilitychange', () => { if (!stopped) { guard(); scheduleNext(0); } });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 })();

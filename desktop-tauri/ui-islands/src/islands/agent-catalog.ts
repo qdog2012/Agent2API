@@ -1,19 +1,26 @@
 import * as React from 'react'
 import { t } from '../i18n'
-import type { AgentClient, AgentModel } from './agent-types'
-import { modelLevels } from './agent-model-config'
+import type { AgentClient, AgentModel, AgentProfile } from './agent-types'
+import { highestReasoningLevel, modelFields, modelLevels } from './agent-model-config'
+
+export type CatalogProvider = {
+  id: string
+  label: string
+}
 
 export type CatalogModel = AgentModel & {
   label: string
   routingGroup?: boolean
   memberCount?: number
   groupSummary?: string
+  providers?: CatalogProvider[]
 }
 
 type RawCatalogModel = AgentModel & {
   routingGroup?: boolean
   memberCount?: number
   groupSummary?: string
+  providers?: CatalogProvider[]
 }
 
 type CatalogWindow = { workbuddyDesktop?: { getAgentModels?: (gatewayKeyId?: string) => Promise<{ models: RawCatalogModel[] }> } }
@@ -21,6 +28,20 @@ const EMPTY_CATALOG: CatalogModel[] = []
 
 function validTokenLimit(value?: number | null): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100_000_000 ? value : null
+}
+
+function normalizeCatalogProviders(providers?: CatalogProvider[]): CatalogProvider[] {
+  if (!Array.isArray(providers)) return []
+  const seen = new Set<string>()
+  const result: CatalogProvider[] = []
+  for (const provider of providers) {
+    const id = provider?.id?.trim()
+    if (!id || seen.has(id.toLowerCase())) continue
+    seen.add(id.toLowerCase())
+    const label = provider?.label?.trim() || id
+    result.push({ id, label })
+  }
+  return result
 }
 
 export async function loadCatalog(gatewayKeyId?: string): Promise<CatalogModel[]> {
@@ -39,18 +60,25 @@ export async function loadCatalog(gatewayKeyId?: string): Promise<CatalogModel[]
     contextWindow: validTokenLimit(model.contextWindow),
     maxOutputTokens: validTokenLimit(model.maxOutputTokens),
     routingGroup: Boolean(model.routingGroup),
+    providers: model.routingGroup ? [] : normalizeCatalogProviders(model.providers),
     label: model.name && model.name !== model.id ? `${model.id} · ${model.name}` : model.id,
   }))
 }
 
-export function catalogModel(client: AgentClient, model: CatalogModel): AgentModel {
-  const { label: _l, routingGroup: _rg, memberCount: _mc, groupSummary: _gs, ...configured } = model
+export function catalogModel(client: AgentClient, model: CatalogModel, protocol?: string): AgentModel {
+  const { label: _l, routingGroup: _rg, memberCount: _mc, groupSummary: _gs, providers: _p, ...configured } = model
+  const reasoningLevels = client.supportsEffort || client.id === 'zcode'
+    ? modelLevels(client, configured.reasoningLevels, protocol)
+    : []
+  const effort = configured.supportsReasoning === false
+    ? ''
+    : highestReasoningLevel(client, reasoningLevels, protocol)
   return {
     ...configured,
     contextWindow: validTokenLimit(configured.contextWindow),
     maxOutputTokens: validTokenLimit(configured.maxOutputTokens),
-    effort: '',
-    reasoningLevels: client.supportsEffort || client.id === 'zcode' ? modelLevels(client, configured.reasoningLevels) : [],
+    effort,
+    reasoningLevels,
   }
 }
 
@@ -72,6 +100,55 @@ export function refreshCatalogModels(client: AgentClient, models: AgentModel[], 
     if (JSON.stringify(model.reasoningLevels) === JSON.stringify(old.reasoningLevels)) updated.reasoningLevels = next.reasoningLevels
     if (updated.effort && !updated.reasoningLevels.includes(updated.effort)) updated.effort = ''
     return updated
+  })
+}
+
+function findCatalogEntry(catalog: CatalogModel[], id: string): CatalogModel | undefined {
+  return catalog.find(item => item.id === id)
+    || catalog.find(item => item.id.toLowerCase() === id.toLowerCase())
+}
+
+export function hasCatalogUpdates(client: AgentClient, profile: AgentProfile, catalog: CatalogModel[]): boolean {
+  if (profile.kind !== 'gateway' || !client.supportsModels || !profile.models.length || !catalog.length) return false
+  const fields = modelFields(client, profile)
+  const checksLevels = client.supportsEffort || client.id === 'zcode'
+  return profile.models.some(model => {
+    const known = findCatalogEntry(catalog, model.id)
+    if (!known) return false
+    const fresh = catalogModel(client, known)
+    for (const key of ['contextWindow', 'maxOutputTokens', 'supportsTools', 'supportsImages', 'supportsVideo', 'supportsReasoning'] as const) {
+      if (fields.includes(key) && fresh[key] != null && model[key] !== fresh[key]) return true
+    }
+    if (checksLevels) {
+      const currentLevels = modelLevels(client, model.reasoningLevels, profile.protocol)
+      const freshLevels = modelLevels(client, fresh.reasoningLevels, profile.protocol)
+      if ((freshLevels.length > 0 || fresh.supportsReasoning === false) && JSON.stringify(currentLevels) !== JSON.stringify(freshLevels)) {
+        return true
+      }
+    }
+    return false
+  })
+}
+
+export function syncCatalogModels(client: AgentClient, models: AgentModel[], catalog: CatalogModel[]): AgentModel[] {
+  return models.map(model => {
+    const known = findCatalogEntry(catalog, model.id)
+    if (!known) return model
+    const fresh = catalogModel(client, known)
+    const nextLevels = fresh.reasoningLevels
+    const nextEffort = model.effort && nextLevels.includes(model.effort) ? model.effort : ''
+    return {
+      ...model,
+      name: model.name && model.name !== model.id ? model.name : fresh.name,
+      contextWindow: fresh.contextWindow ?? model.contextWindow,
+      maxOutputTokens: fresh.maxOutputTokens ?? model.maxOutputTokens,
+      supportsTools: fresh.supportsTools ?? model.supportsTools,
+      supportsImages: fresh.supportsImages ?? model.supportsImages,
+      supportsVideo: fresh.supportsVideo ?? model.supportsVideo,
+      supportsReasoning: fresh.supportsReasoning ?? model.supportsReasoning,
+      reasoningLevels: nextLevels.length > 0 || fresh.supportsReasoning === false ? nextLevels : model.reasoningLevels,
+      effort: nextEffort,
+    }
   })
 }
 

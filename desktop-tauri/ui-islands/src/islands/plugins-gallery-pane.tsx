@@ -138,6 +138,8 @@ export function PluginsGalleryPane({
   onTaskCreate,
   onOpenInstall,
   onOpenMissing,
+  onRemoveMissingAccounts,
+  removingMissingAccounts,
   onRefreshStore,
   onForceLoad,
   onCheck,
@@ -242,6 +244,8 @@ export function PluginsGalleryPane({
   onTaskCreate: () => void
   onOpenInstall: () => void
   onOpenMissing: () => void
+  onRemoveMissingAccounts: () => void
+  removingMissingAccounts: boolean
   onRefreshStore: () => void
   onForceLoad: () => Promise<void>
   onCheck: () => void
@@ -300,7 +304,6 @@ export function PluginsGalleryPane({
     )
   )
 
-  const compactMagpieSource = isProvidersRail && providerFilters.ecosystem === 'magpie'
   const showUnifiedOverviewEmpty = isGroupedOverview && payload !== null && groupedTotalCount === 0 && !unmatchedScriptOperation
   const showErrorEmpty = isErrorRail && payload !== null && errorTotalCount === 0 && !unmatchedScriptOperation
   const showStandaloneProviderEmpty = (isProvidersRail || (isOverviewRail && overviewType === 'providers'))
@@ -368,7 +371,7 @@ export function PluginsGalleryPane({
     if (row.kind === 'native-installed') {
       const pack = row.pack
       const operation = operationById.get(pack.id)
-      return <InstalledPluginCard key={row.key} viewMode={viewMode} pack={pack} store={row.store}
+      return <InstalledPluginCard key={row.key} viewMode={viewMode} emphasizeUpdated={sortBy === 'updated'} pack={pack} store={row.store}
         host={host || null} update={updatesById.get(pack.id)} operation={operation} disabled={locked || operation?.active === true}
         checking={checking} selecting={selecting} selected={rowSelected} selectionDisabled={selectionDisabled}
         selectionKey={row.selectionKey} onToggleSelect={onToggleSelect} resolveIcon={resolveIcon}
@@ -377,7 +380,7 @@ export function PluginsGalleryPane({
     if (row.kind === 'native-store') {
       const item = row.item
       const operation = operationById.get(item.id)
-      return <StorePluginCard key={row.key} viewMode={viewMode} item={item} target={target}
+      return <StorePluginCard key={row.key} viewMode={viewMode} emphasizeUpdated={sortBy === 'updated'} item={item} target={target}
         operation={operation} disabled={locked}
         selecting={selecting} selected={rowSelected} selectionDisabled={selectionDisabled}
         selectionKey={row.selectionKey} onToggleSelect={onToggleSelect} resolveIcon={resolveIcon}
@@ -386,7 +389,7 @@ export function PluginsGalleryPane({
     if (row.kind === 'script-installed') {
       return scriptCtrl.renderInstalled(row.pack, {
         viewMode,
-        compactSource: compactMagpieSource,
+        compactSource: false,
         selecting,
         selected: rowSelected,
         selectionDisabled,
@@ -396,7 +399,7 @@ export function PluginsGalleryPane({
     }
     return scriptCtrl.renderRecommended(row.item, {
       viewMode,
-      compactSource: compactMagpieSource,
+      compactSource: false,
       selecting,
       selected: rowSelected,
       selectionDisabled,
@@ -443,6 +446,9 @@ export function PluginsGalleryPane({
             count={missingCount}
             accounts={missingAccounts}
             onOpen={onOpenMissing}
+            onRemoveAccounts={onRemoveMissingAccounts}
+            removingAccounts={removingMissingAccounts}
+            removeDisabled={locked}
             t={t}
           />
         ) : null}

@@ -34,6 +34,7 @@ use axum::extract::{Json, OriginalUri, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::server::api::health::UNCONFIGURED_REASON;
 use crate::server::config;
@@ -67,6 +68,14 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_models = !query
+        .get("models")
+        .is_some_and(|value| matches!(value.trim(), "0" | "false" | "none" | "off"));
+    let expected_rev = query
+        .get("rev")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let expected_icons_rev = query
         .get("iconsRev")
         .map(|value| value.trim())
@@ -76,6 +85,13 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         crate::server::core::plugin_host::provider_icons_with_rev,
     );
     let icons_unchanged = expected_icons_rev.as_deref() == Some(provider_icons_rev.as_str());
+    let models = if include_models {
+        crate::server::core::blocking::in_place(|| {
+            crate::server::core::providers::catalog::session_models(state.store())
+        })
+    } else {
+        Vec::new()
+    };
     let mut payload = json!({
         "health": {
             "upstreamConfigured": configured,
@@ -108,9 +124,7 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 同一份合并结果：界面上的模型清单必须等于客户端能拿到的清单，否则用户会照着一个
         // 路由不到的模型名去调（改造前这里只读 workbuddy 单家，另三家在界面上不可见）。
         // 每条另带 provider / providerLabel，供网关页按家分组。
-        "models": crate::server::core::blocking::in_place(|| {
-            crate::server::core::providers::catalog::session_models(state.store())
-        }),
+        "models": models,
         // 启动期的历史统计整理是否还在后台跑（模型维度回填 / 来源维度回填 /
         // 保留期裁剪）。界面可据此显示一条轻提示；它不影响账号与转发。
         "maintenance": { "running": state.startup_maintenance_running() },
@@ -127,18 +141,43 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 没申报的家不在表里 —— 界面走自己的兜底表，旧插件照常工作。
         "accountFeatures": account_features(),
         "claimVerificationProviders": crate::server::core::plugin_host::wasm::claim_verification_providers(),
+        "claimVerificationPending": crate::server::core::plugin_host::wasm::verification::waiting_targets(),
         "accountVerificationProviders": crate::server::core::plugin_host::wasm::account_verification_providers(),
         "desktopLaunch": crate::server::core::plugin_host::wasm::desktop_launch::summaries(),
         "desktopLaunchHost": crate::server::core::plugin_host::wasm::desktop_launch::host_status(),
         "providerIconsRev": provider_icons_rev,
         "pluginStartup": plugin_startup,
     });
+    let rev = session_revision(&payload, include_models);
+    if icons_unchanged && expected_rev.as_deref() == Some(rev.as_str()) {
+        return ok_json(json!({ "unchanged": true, "rev": rev }));
+    }
+    payload["rev"] = Value::String(rev);
     if icons_unchanged {
         payload["providerIconsUnchanged"] = Value::Bool(true);
     } else {
         payload["providerIcons"] = provider_icons;
     }
     ok_json(payload)
+}
+
+fn session_revision(payload: &Value, include_models: bool) -> String {
+    let mut canonical = payload.clone();
+    if let Some(startup) = canonical.get_mut("pluginStartup").and_then(Value::as_object_mut) {
+        startup.remove("now");
+    }
+    if let Some(sorting) = canonical
+        .get_mut("accounts")
+        .and_then(|accounts| accounts.get_mut("sorting"))
+        .and_then(Value::as_object_mut)
+    {
+        sorting.remove("updatedAt");
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(if include_models { b"m1" } else { b"m0" });
+    hasher.update(canonical.to_string().as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..16].to_string()
 }
 
 /// 插件与内置订阅共用的公开账号能力表。
@@ -1928,8 +1967,57 @@ pub(super) fn original_callback_url(
         .ok_or_else(|| GatewayError::bad_request("登录回调缺少原始主机地址"))?;
     host.parse::<axum::http::uri::Authority>()
         .map_err(|_| GatewayError::bad_request("登录回调主机地址无效"))?;
-    let scheme = uri.scheme_str().unwrap_or("http");
+    // 原生 TLS 会覆盖此头，反代可能传递逗号分隔的协议链。
+    let https = headers.get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    let scheme = if https { "https" } else { "http" };
     Ok(format!("{scheme}://{host}{uri}"))
+}
+
+#[test]
+fn callback_preserves_forwarded_scheme_and_raw_query() {
+    use axum::http::{header::HOST, HeaderMap, Uri};
+    let mut headers = HeaderMap::new();
+    headers.insert(HOST, "login.example:8443".parse().unwrap());
+    let path = "/auth/callback?code=a%2Bb&state=x%2Fy";
+    let uri: Uri = path.parse().unwrap();
+    for (proto, expected) in [
+        ("HTTPS, http", "https"),
+        ("http, https", "http"),
+        ("invalid", "http"),
+    ] {
+        headers.insert("x-forwarded-proto", proto.parse().unwrap());
+        assert_eq!(
+            original_callback_url(&uri, &headers).unwrap(),
+            format!("{expected}://login.example:8443{path}")
+        );
+    }
+    headers.remove("x-forwarded-proto");
+    assert_eq!(original_callback_url(&uri, &headers).unwrap(), format!("http://login.example:8443{path}"));
+    let absolute: Uri = format!("https://example.org{path}").parse().unwrap();
+    assert_eq!(original_callback_url(&absolute, &headers).unwrap(), absolute.to_string());
+}
+
+#[test]
+fn session_revision_changes_when_provider_groups_change() {
+    let base = json!({
+        "accounts": {
+            "accounts": [],
+            "providerGroups": { "groups": [], "assignments": {} }
+        }
+    });
+    let updated = json!({
+        "accounts": {
+            "accounts": [],
+            "providerGroups": {
+                "groups": [{ "id": "pg-1", "name": "订阅组", "color": "blue" }],
+                "assignments": { "workbuddy": "pg-1" }
+            }
+        }
+    });
+    assert_ne!(session_revision(&base, true), session_revision(&updated, true));
 }
 
 // ─── POST /api/session/refresh ──────────────────────────────

@@ -6,18 +6,19 @@ import type { AccountRecord, AccountSorting } from './accounts-shared'
 import { RoutingConsumptionOrder } from './routing-account-order'
 import type { RoutingCanvasActivity } from './routing-canvas-activity'
 import type { RouteAccountOrderMode, RouteMember } from './routing-types'
+import { effectiveMemberAccountIds, memberAccountScope } from './routing-group-form'
 import type { useRoutingDrag } from './routing-drag'
 import { RoutingAccountRow, RoutingActions, RoutingProviderMark, routingOrderKey } from './routing-canvas-controls'
 import { RouteIcon } from './routing-ui'
 
 const MEMBER_ACCOUNT_PAGE_SIZE = 50
 
-export function RoutingMemberCard({ member, accounts, label, name, index, first, last, open, locked, query, drag, sorting, now, activity,
-  onOpen, onJoin, onMove, onAccounts, onToggleAccount, onMoveAccount, onOrderMode, onAccount, onSort }: {
-  member: RouteMember; accounts: AccountRecord[]; label: string; name: string; index: number; first: boolean; last: boolean; open: boolean; locked: boolean; query: string
+export function RoutingMemberCard({ member, accounts, label, name, index, first, last, open, locked, canRemove, query, drag, sorting, now, activity,
+  onOpen, onJoin, onMove, onAccounts, onToggleAccount, onMoveAccount, onOrderMode, onAccount, onSort, onRemove }: {
+  member: RouteMember; accounts: AccountRecord[]; label: string; name: string; index: number; first: boolean; last: boolean; open: boolean; locked: boolean; canRemove: boolean; query: string
   drag: ReturnType<typeof useRoutingDrag>; onOpen(open: boolean): void; onJoin(on: boolean): void; onMove(direction: number): void
   onAccounts(): void; onToggleAccount(id: string): void; onMoveAccount(id: string, direction: number): void; onOrderMode(mode: RouteAccountOrderMode): void
-  onAccount(id: string): void; sorting?: AccountSorting | null; now: number; activity: RoutingCanvasActivity; onSort(): void
+  onAccount(id: string): void; sorting?: AccountSorting | null; now: number; activity: RoutingCanvasActivity; onSort(): void; onRemove(): void
 }) {
   const [shown, setShown] = React.useState<{ joined: number; excluded: number }>({
     joined: MEMBER_ACCOUNT_PAGE_SIZE,
@@ -38,16 +39,16 @@ export function RoutingMemberCard({ member, accounts, label, name, index, first,
     () => new Map(available.map(account => [account.id, account])),
     [available],
   )
-  const memberAccountSet = React.useMemo(() => new Set(member.accounts), [member.accounts])
+  const isAllScope = memberAccountScope(member) === 'all'
   const runningAccounts = activity.members[member.id] || {}
   const orderMode: RouteAccountOrderMode = member.accountOrderMode === 'manual' ? 'manual' : 'followGroup'
   const followGroup = orderMode === 'followGroup'
   const liveOrder = followGroup ? sorting?.accountOrder?.[member.provider] : undefined
-  const joinedOrder = React.useMemo(() => {
-    if (!liveOrder?.length) return member.accounts
-    const rank = new Map(liveOrder.map((id, i) => [id, i]))
-    return [...member.accounts].sort((a, b) => (rank.get(a) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b) ?? Number.MAX_SAFE_INTEGER))
-  }, [liveOrder, member.accounts])
+  const joinedOrder = React.useMemo(
+    () => effectiveMemberAccountIds(member, available, liveOrder),
+    [member, available, liveOrder],
+  )
+  const memberAccountSet = React.useMemo(() => new Set(joinedOrder), [joinedOrder])
   const joinedRank = React.useMemo(() => new Map(joinedOrder.map((id, idx) => [id, idx])), [joinedOrder])
   const order = React.useMemo(
     () => [...new Set([...joinedOrder, ...(liveOrder || []), ...available.map(account => account.id), ...Object.keys(runningAccounts)])],
@@ -73,16 +74,21 @@ export function RoutingMemberCard({ member, accounts, label, name, index, first,
         title={member.included ? t('移出本路由') : t('加入路由')} />
       <Button variant='ghost' size='icon-sm' className='routing-settings-button' disabled={locked}
         title={t('分组设置')} aria-label={t('{name} · 分组设置', { name: label })} onClick={onSort}><RouteIcon name='settings' size={14} /></Button>
+      <Button variant='ghost' size='icon-sm' className='routing-settings-button hover:text-destructive' disabled={locked || !canRemove}
+        title={canRemove ? t('从路由组移除') : t('路由组至少保留 1 个成员模型')}
+        aria-label={canRemove ? t('移除 {model}', { model: name }) : t('路由组至少保留 1 个成员模型')}
+        onClick={onRemove}><RouteIcon name='trash' size={14} /></Button>
       <RoutingActions label={t('路由成员操作')} actions={[
         { label: t('提高优先级'), icon: 'arrowUp', disabled: orderLocked || !member.included || first, onClick: () => onMove(-1) },
         { label: t('降低优先级'), icon: 'arrowDown', disabled: orderLocked || !member.included || last, onClick: () => onMove(1) },
         { label: t('参与账号'), icon: 'accounts', disabled: locked, onClick: onAccounts },
+        { label: t('从路由组移除'), icon: 'trash', destructive: true, disabled: locked || !canRemove, onClick: onRemove },
       ]} />
     </header>
     <RoutingConsumptionOrder provider={member.provider} sorting={sorting} independent disabled={locked}
       orderMode={orderMode} onOrderModeChange={onOrderMode} onSettings={onSort} />
     <CollapsibleContent className='routing-config-accounts'>
-      <div className='routing-member-summary'><span>{t('{selected} / {total} 个账号参与', { selected: member.accounts.length, total: available.length })}</span>
+      <div className='routing-member-summary'><span>{t('{selected} / {total} 个账号参与', { selected: joinedOrder.length, total: available.length })}{isAllScope ? ` · ${t('自动跟随新增')}` : ''}</span>
         <Button variant='link' size='sm' disabled={locked} onClick={onAccounts}>{t('选择账号')}</Button></div>
       {open ? [true, false].map(joined => {
         const bucket = joined ? 'joined' : 'excluded'

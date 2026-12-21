@@ -438,6 +438,9 @@ const BRIDGE_JS: &str = r#"
     refreshFingerprintBank: () => call('POST', '/api/models/fingerprint/refresh', {}),
     generateFingerprintChallenges: payload => call('POST', '/api/models/fingerprint/challenges', payload || {}),
     analyzeFingerprint: payload => call('POST', '/api/models/fingerprint/analyze', payload || {}),
+    getFingerprintRecords: () => call('GET', '/api/models/fingerprint/records'),
+    saveFingerprintRecord: payload => call('POST', '/api/models/fingerprint/records', payload || {}),
+    deleteFingerprintRecord: payload => call('POST', '/api/models/fingerprint/records/delete', payload || {}),
 
     // ── 网关 API Key（多把）──
     getKeys: () => call('GET', '/api/keys'),
@@ -485,13 +488,15 @@ const BRIDGE_JS: &str = r#"
     getRoutingParallel: () => call('GET', '/api/routing/parallel'),
     saveRoutingParallel: payload => call('PUT', '/api/routing/parallel', payload),
     getRoutingConfig: () => call('GET', '/api/routing'),
-    getRoutingWorkspace: model => call('GET', '/api/routing/workspace' + toQuery({ model })),
+    getRoutingWorkspace: (model, options) => call('GET', '/api/routing/workspace' + toQuery({ model, rev: options && options.rev })),
     saveRoutingProfile: payload => call('PUT', '/api/routing/profile', payload || {}),
     getRoutingGroups: () => call('GET', '/api/routing/groups'),
     saveRoutingGroup: payload => call('PUT', '/api/routing/groups', payload),
     previewRouting: payload => call('POST', '/api/routing/preview', payload),
     getRoutingSticky: model => call('GET', '/api/routing/sticky' + toQuery({ model })),
     clearRoutingSticky: payload => call('POST', '/api/routing/sticky/clear', payload || {}),
+    getRoutingStickyCandidates: id => call('GET', '/api/routing/sticky/candidates' + toQuery({ id })),
+    rebindRoutingSticky: payload => call('POST', '/api/routing/sticky/rebind', payload || {}),
     getRoutingReplays: query => call('GET', '/api/routing/replays' + toQuery(query)),
     getRoutingFlow: query => call('GET', '/api/routing/flow' + toQuery(query)),
     getRoutingTrace: query => call('GET', '/api/routing/trace' + toQuery(query)),
@@ -653,6 +658,11 @@ const BRIDGE_JS: &str = r#"
       '/api/accounts/checkin',
       typeof arg === 'string' ? { id: arg } : (arg && typeof arg === 'object' ? arg : {}),
     ),
+    // 叫停正在跑的手动批量签到；回 `{ cancelled }`。
+    stopCheckinAll: () => call('POST', '/api/accounts/checkin/cancel', {}),
+    // 起一轮后台的手动批量签到（立刻回状态，不等跑完）与它的状态（进度 / 结果）。
+    startCheckinAll: arg => call('POST', '/api/accounts/checkin/start', arg && typeof arg === 'object' ? arg : {}),
+    getCheckinStatus: () => call('GET', '/api/accounts/checkin/status'),
     getCampaignRewards: id =>
       call('GET', '/api/accounts/' + encodeURIComponent(String(id || '')) + '/campaigns'),
     claimCampaignReward: (id, campaignId) =>
@@ -1150,7 +1160,7 @@ const BRIDGE_JS: &str = r#"
     // ── 调试模式（设置页「通用 → 调试模式」）──
     // 开关存配置（debugMode）：开启后转发层把上游原始报文（凭据类头已脱敏）
     // 落到统一库的 debug_traffic 表，请求日志页的「详情」列据此展示。
-    getDebug: () => call('GET', '/api/debug'),
+    getDebug: options => call('GET', options && options.lightweight ? '/api/debug?view=switch' : '/api/debug'),
     saveDebug: enabled => call('PUT', '/api/debug', { debugMode: enabled }),
     // 按 id 取一条请求的原始报文（列表接口不返回报文，见后端 debug_api 的模块头）。
     // 找不到时后端给 404，前端据此显示「该请求没有保存原始报文」。
@@ -1170,6 +1180,12 @@ const BRIDGE_JS: &str = r#"
       label: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
     }, callback),
     takeTrayUpdateCheck: () => invoke('take_update_check_request'),
+    // 网页深链接导入（agent2api://）：先订阅通知，订阅就绪后自动拉取冷启动或重建前的待确认队列。
+    onDeepLinkImport: callback => on('deep-link:import', callback, {
+      kind: 'WebviewWindow',
+      label: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
+    }, callback),
+    takeDeepLinkImports: () => invoke('take_deep_link_imports'),
     onFloatIslandNavigate: callback => on('float-island-navigate', callback, {
       kind: 'WebviewWindow',
       label: window.__TAURI_INTERNALS__.metadata.currentWebview.label,
@@ -1319,6 +1335,9 @@ const BRIDGE_JS: &str = r#"
     getModelPricing: () => call('GET', '/api/model-pricing'),
     saveModelPricing: payload => call('PUT', '/api/model-pricing', payload || {}),
     refreshFxRate: () => call('POST', '/api/model-pricing/fx/refresh', {}),
+
+    // ── 设置页一次取齐配置 ──
+    getSettingsBootstrap: () => call('GET', '/api/settings/bootstrap'),
   };
   if (target) {
     const api = window.workbuddyDesktop;

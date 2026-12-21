@@ -47,6 +47,35 @@ use super::errors::strict;
 #[path = "rpc_images.rs"]
 mod images;
 
+/// 过滤插件返回的 `until`：若恰好是当前北京自然日的次日零点（`00:00:00`），
+/// 说明平台按自然日重置而非真正的滚动冷却窗口，按普通每日签到处理以避免零点扎堆。
+fn effective_rolling_until(now_ms: i64, raw_until: Option<i64>, is_wasm: bool) -> Option<i64> {
+    let max_span_ms = if is_wasm { 366 } else { 7 } * 86_400_000;
+    let until = raw_until.filter(|until| *until > now_ms && *until <= now_ms + max_span_ms)?;
+    if crate::server::core::beijing::is_next_day_midnight(now_ms, until) {
+        return None;
+    }
+    Some(until)
+}
+
+/// 归一化插件 `details.dailyCheckin`：若把次日北京时间零点标成了 `kind: "rolling"`，
+/// 去掉 `kind`/`until` 使其回到普通自然日签到口径。
+fn normalize_daily_checkin_state(now_ms: i64, state: &Value) -> Value {
+    let mut normalized = state.clone();
+    let Some(obj) = normalized.as_object_mut() else {
+        return normalized;
+    };
+    let anchor_ms = obj.get("at").and_then(Value::as_i64).filter(|at| *at > 0).unwrap_or(now_ms);
+    let is_midnight_rolling = obj.get("kind").and_then(Value::as_str) == Some("rolling")
+        && obj.get("until").and_then(Value::as_i64)
+            .is_some_and(|until| crate::server::core::beijing::is_next_day_midnight(anchor_ms, until));
+    if is_midnight_rolling {
+        obj.remove("kind");
+        obj.remove("until");
+    }
+    normalized
+}
+
 #[cfg(test)]
 #[path = "rpc_tests.rs"]
 mod tests;
@@ -165,6 +194,8 @@ pub struct RpcAdapter {
     binding: Option<Arc<tokio::sync::OnceCell<RpcAdapter>>>,
     /// 握手时取回的能力位（本地缓存）。
     capabilities: proto::Capabilities,
+    /// 握手时取回的完整只读元数据（热更新切换期间仍供注册表读取，避免能力位断档）。
+    provider_info: Arc<proto::ProviderInfo>,
     web_tool_emulation: bool,
     web_tool_fallback: Option<crate::server::core::upstream::web_tools::Profile>,
     image_generation: bool,
@@ -210,15 +241,25 @@ impl RpcAdapter {
             binding: None,
             web_tool_emulation: web_tool_fallback.is_some(),
             web_tool_fallback,
-            capabilities: info.capabilities,
+            capabilities: info.capabilities.clone(),
             image_generation: false,
             image_editing: false,
-            image_models: info.default_models.into_iter()
-                .filter(crate::server::core::providers::images::model_is_image).collect(),
+            image_models: info.default_models.iter()
+                .filter(|model| crate::server::core::providers::images::model_is_image(model))
+                .cloned().collect(),
             web_search: None,
-            refusal_finishes: leak_slice(info.refusal_finishes),
-            refusal_markers: leak_slice(info.refusal_markers),
+            refusal_finishes: leak_slice(info.refusal_finishes.clone()),
+            refusal_markers: leak_slice(info.refusal_markers.clone()),
+            provider_info: Arc::new(info),
         }
+    }
+
+    pub(super) fn provider_info(&self) -> proto::ProviderInfo {
+        (*self.metadata().provider_info).clone()
+    }
+
+    pub(super) fn supports_daily_activity(&self) -> bool {
+        super::is_daily_activity_provider(&self.metadata().provider_info)
     }
 
     pub(super) fn configure_script_execution(&mut self, account_user_agent: bool, stop_on_error: bool) {
@@ -319,7 +360,7 @@ impl RpcAdapter {
         // 脚本签到可包含多步领取与对话任务，不能套用单次网络请求的两分钟预算。
         let timeout = if self.host.options.script && method == proto::methods::gateway::CHECKIN_CLAIM {
             Duration::from_secs(600)
-        } else if self.host.options.wasm.is_some() && self.id == "workbuddy-intl"
+        } else if self.host.options.wasm.is_some() && self.metadata().supports_daily_activity()
             && method == proto::methods::gateway::ADMIN_ACTION && params["action"] == "activity.run" {
             Duration::from_secs(60)
         } else { NETWORK_TIMEOUT };
@@ -647,14 +688,22 @@ impl ProviderAdapter for RpcAdapter {
         self.metadata().web_search.clone()
     }
 
-    fn forwards_images(&self) -> bool { self.metadata().host.options.wasm.is_some() }
+    fn forwards_images(&self) -> bool {
+        self.metadata().host.options.wasm.is_some() || self.metadata().host.options.script
+    }
 
     fn forward_images<'a>(
         &'a self, account_id: &'a str, body: &'a Value, client_headers: &'a HeaderMap,
         proxy: Option<ResolvedProxy>, operation: crate::server::core::providers::images::ImageOperation,
         telemetry: &'a Arc<RequestTelemetry>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ForwardOutcome, GatewayError>> + Send + 'a>> {
-        Box::pin(async move { self.wasm_images(account_id, body, client_headers, proxy, operation, telemetry).await })
+        Box::pin(async move {
+            if self.metadata().host.options.script {
+                self.script_images(account_id, body, client_headers, proxy, operation, telemetry).await
+            } else {
+                self.wasm_images(account_id, body, client_headers, proxy, operation, telemetry).await
+            }
+        })
     }
 
     fn build_image_request_async<'a>(
@@ -1146,13 +1195,13 @@ impl ProviderAdapter for RpcAdapter {
                 params["provider"] = Value::String(self.id.into());
                 return self.network(action, params).await;
             }
-            let activity = self.id == "workbuddy-intl" && action == "activity.run"
+            let activity = self.metadata().supports_daily_activity() && action == "activity.run"
                 && payload.get("mode").and_then(Value::as_str) != Some("claim");
             let mut activity_payload = payload.clone();
             let access = if activity {
-                let (models, identity) = crate::server::core::billing::keepalive::authorized_models()?;
+                let (models, identity) = crate::server::core::billing::keepalive::authorized_models_for(self.id)?;
                 activity_payload["models"] = serde_json::json!(models);
-                let name = crate::server::core::billing::keepalive::account_name(store, account_id);
+                let name = crate::server::core::billing::keepalive::account_name_for(store, self.id, account_id);
                 Some((identity, name))
             } else { None };
             let mut params = self.with_account(account_id);
@@ -1188,7 +1237,7 @@ impl ProviderAdapter for RpcAdapter {
                 error
             });
             if let Some((identity, name)) = access {
-                crate::server::core::billing::keepalive::record_activity(account_id, &name, started_at, &result, identity);
+                crate::server::core::billing::keepalive::record_activity_for(self.id, account_id, &name, started_at, &result, identity);
             }
             result
         })
@@ -1966,10 +2015,10 @@ impl ProviderAdapter for RpcAdapter {
                 self.call(proto::methods::gateway::CHECKIN_CLAIM, params, timeout).await?
             };
             let retry_at = value.get("retryAt").cloned();
-            let checkin_until = (self.host.options.script || self.host.options.wasm.is_some()).then(|| value.get("until").and_then(Value::as_i64))
-                .flatten().filter(|until| *until > crate::server::logging::now_ms()
-                    && *until <= crate::server::logging::now_ms()
-                        + if self.host.options.wasm.is_some() { 366 } else { 7 } * 86_400_000);
+            let checkin_now = crate::server::logging::now_ms();
+            let checkin_until = (self.host.options.script || self.host.options.wasm.is_some())
+                .then(|| effective_rolling_until(checkin_now, value.get("until").and_then(Value::as_i64), self.host.options.wasm.is_some()))
+                .flatten();
             let details = value.get("details").cloned();
             let catalog = value.get("catalog").cloned();
             let refresh_catalog = value.get("catalogRefreshRequired").and_then(Value::as_bool) == Some(true);
@@ -2043,8 +2092,9 @@ impl ProviderAdapter for RpcAdapter {
                         }
                     }
                     if let Some(state) = details.get("dailyCheckin").filter(|state| state.is_object()) {
-                        claim["dailyCheckin"] = state.clone();
-                        if let Err(message) = store.plugin_set_ledger(account_id, "dailyCheckin", state) {
+                        let normalized = normalize_daily_checkin_state(checkin_now, state);
+                        claim["dailyCheckin"] = normalized.clone();
+                        if let Err(message) = store.plugin_set_ledger(account_id, "dailyCheckin", &normalized) {
                             crate::server::logging::verbose("[Checkin]", &message);
                         }
                     }
@@ -2690,4 +2740,72 @@ fn headers_json(headers: &HeaderMap) -> Value {
         }
     }
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod rolling_until_tests {
+    use super::*;
+
+    #[test]
+    fn effective_rolling_until_ignores_next_beijing_midnight() {
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-17T16:56:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let next_midnight_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T00:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let rolling_24h_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T16:56:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+
+        assert_eq!(effective_rolling_until(now_ms, Some(next_midnight_ms), false), None);
+        assert_eq!(effective_rolling_until(now_ms, Some(next_midnight_ms), true), None);
+        assert_eq!(
+            effective_rolling_until(now_ms, Some(rolling_24h_ms), false),
+            Some(rolling_24h_ms)
+        );
+        assert_eq!(
+            effective_rolling_until(now_ms, Some(rolling_24h_ms), true),
+            Some(rolling_24h_ms)
+        );
+    }
+
+    #[test]
+    fn normalize_daily_checkin_state_strips_midnight_rolling_marker() {
+        let at_ms = chrono::DateTime::parse_from_rfc3339("2026-12-17T08:30:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let next_midnight_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T00:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let rolling_24h_ms = chrono::DateTime::parse_from_rfc3339("2026-12-18T08:30:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+
+        let midnight_state = serde_json::json!({
+            "at": at_ms,
+            "kind": "rolling",
+            "until": next_midnight_ms,
+            "completed": true,
+            "completedCount": 1,
+            "totalCount": 1,
+            "sourcesComplete": true,
+        });
+        let normalized = normalize_daily_checkin_state(at_ms, &midnight_state);
+        assert!(normalized.get("kind").is_none());
+        assert!(normalized.get("until").is_none());
+
+        let rolling_state = serde_json::json!({
+            "at": at_ms,
+            "kind": "rolling",
+            "until": rolling_24h_ms,
+            "completed": true,
+            "completedCount": 1,
+            "totalCount": 1,
+            "sourcesComplete": true,
+        });
+        let kept = normalize_daily_checkin_state(at_ms, &rolling_state);
+        assert_eq!(kept.get("kind").and_then(Value::as_str), Some("rolling"));
+        assert_eq!(kept.get("until").and_then(Value::as_i64), Some(rolling_24h_ms));
+    }
 }

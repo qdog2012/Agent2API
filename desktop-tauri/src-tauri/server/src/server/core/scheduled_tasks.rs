@@ -108,7 +108,7 @@ pub const TASKS: [TaskDef; 8] = [
     TaskDef {
         id: TASK_UPDATE_CHECK,
         label: "软件检查更新",
-        description: "定期检查最新发布版本，默认每 4 小时一次。检查结果、排期和冷却跨重启保留；与「设置 → 软件更新」共用设置与检查结果。",
+        description: "定期检查最新发布版本，默认每 60 分钟一次。检查结果、排期和冷却跨重启保留；与「设置 → 软件更新」共用设置与检查结果。",
         unit: "minutes",
         runner: Runner::Backend,
         min: config::INTERVAL_MIN_MINUTES,
@@ -128,7 +128,7 @@ pub const TASKS: [TaskDef; 8] = [
     TaskDef {
         id: TASK_MAGPIE_PLUGIN,
         label: "Magpie 插件检查",
-        description: "定期刷新 Magpie 官方与 GitHub 插件清单，并检查已安装脚本插件的新版本，默认每 6 小时一次。",
+        description: "定期刷新 Magpie 官方与 GitHub 插件清单，并检查已安装脚本插件的新版本，默认每 10 分钟一次。",
         unit: "minutes",
         runner: Runner::Backend,
         min: config::INTERVAL_MIN_MINUTES,
@@ -464,6 +464,11 @@ pub fn spawn(store: AccountStore, update: UpdateManager) {
                 let state = states.get(&state_key(task.id));
                 // 在跑（长任务）或还没到点（含失败冷却 / 占位租约）都跳过
                 if state.is_some_and(|state| state.running() || logging::now_ms() < state.due_at()) {
+                    continue;
+                }
+                // 到点：若系统处于严重内存压力（如 Windows 虚拟内存逼近耗尽），本轮先跳过自动后台任务，
+                // 避免继续拉起子进程或扩大内存压力；手动立即执行不受此限制。
+                if crate::server::core::runtime_capacity::low_memory_block_reason().is_some() {
                     continue;
                 }
                 // 到点：跑一次（`run_backend` 内部按当前间隔重新排期）。

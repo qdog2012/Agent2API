@@ -75,6 +75,7 @@ pub mod auto_checkin;
 // 判据与执行链在 `core::upstream::continuation`，这里只是那两个数的读写入口；
 // 独立成文件而不是塞进 config_api —— 理由见该模块头。
 pub mod auto_continue;
+pub mod safeguards;
 pub mod billing;
 pub mod branding;
 pub mod captcha;
@@ -216,6 +217,7 @@ pub mod task_jobs;
 pub mod task_plugins;
 pub mod local_collectors;
 pub mod session;
+pub mod settings_bootstrap;
 // 侧边栏布局（GET/PUT /api/sidebar-layout）：桌面壳与网页端两个 origin
 // 共享同一份菜单布局，见该文件模块头
 pub mod sidebar_layout;

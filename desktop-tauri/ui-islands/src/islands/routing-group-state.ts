@@ -38,6 +38,16 @@ export function useRouteGroups(onSaved: () => void, onRemoved: () => void) {
     catch (failure) { setError(errorMessage(failure)) }
     finally { refs.current.loading = false; setLoading(false) }
   }, [apply])
+  const refreshingRef = React.useRef(false)
+  const refresh = React.useCallback(async () => {
+    if (refs.current.busy || refs.current.loading || refreshingRef.current) return
+    refreshingRef.current = true
+    try {
+      const next = await bridge().getRoutingGroups()
+      if (!refs.current.busy && !refs.current.loading) apply(next)
+    } catch { /* 静默刷新失败时不打断当前编辑 */ }
+    finally { refreshingRef.current = false }
+  }, [apply])
   React.useEffect(() => { void load() }, [load])
   const reload = async () => {
     const id = refs.current.selected, draft = refs.current.drafts[id]
@@ -71,7 +81,7 @@ export function useRouteGroups(onSaved: () => void, onRemoved: () => void) {
   const save = async () => {
     const draft = refs.current.drafts[refs.current.selected]
     if (!draft || refs.current.busy || refs.current.loading || !groupDirty(draft)) return
-    if (!draft.group.members.some(member => member.included && member.accounts.length)
+    if (!draft.group.members.some(member => member.included && (member.accountScope === 'all' || member.accounts.length))
       && !await confirmDialog(t('此入口没有参与路由的账号。保存后请求将明确失败，不会回退全局或自动恢复参与名单。'), {
         title: t('保存空路由'), confirmText: t('仍然保存'), destructive: true,
       })) return
@@ -108,7 +118,7 @@ export function useRouteGroups(onSaved: () => void, onRemoved: () => void) {
     window.addEventListener('beforeunload', listener)
     return () => window.removeEventListener('beforeunload', listener)
   }, [])
-  return { data, drafts, selected, select: setSelected, draft: drafts[selected], create, update, save, remove, discard, load, reload, busy, loading, error,
+  return { data, drafts, selected, select: setSelected, draft: drafts[selected], create, update, save, remove, discard, load, refresh, reload, busy, loading, error,
     dirtyCount: Object.values(drafts).filter(groupDirty).length }
 }
 export type RouteGroupEditor = ReturnType<typeof useRouteGroups>

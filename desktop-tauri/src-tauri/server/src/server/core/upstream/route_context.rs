@@ -16,6 +16,8 @@ pub(crate) struct RequestRouting {
     require_account: bool,
     pub strict_vision: bool,
     vision_model: Option<String>,
+    pub api_key_id: Option<String>,
+    pub api_key_name: Option<String>,
 }
 
 impl RequestRouting {
@@ -47,6 +49,7 @@ impl RequestRouting {
         Self { settings: profiles.settings_without_group(model, base), profile: profiles.effective(model).cloned(),
             scope: profiles.scope(model).to_string(), captured_at: now, group: None,
             account_id: None, allowed_accounts: None, require_account: false, strict_vision: false, vision_model: None,
+            api_key_id: None, api_key_name: None,
             group_projection: Default::default(), positions }
     }
 
@@ -70,6 +73,8 @@ impl RequestRouting {
             .filter(|ids| !ids.is_empty())
             .map(|ids| ids.into_iter().collect());
         routing.require_account = scope.is_some_and(|scope| scope.requires_account());
+        routing.api_key_id = scope.and_then(|scope| scope.key_id()).map(str::to_string);
+        routing.api_key_name = scope.and_then(|scope| scope.key_name()).map(str::to_string);
         if let Some(id) = &routing.account_id {
             routing.positions.retain(|account, _| account == id);
         }
@@ -219,9 +224,19 @@ impl RequestRouting {
             "providerCount": self.profile.as_ref().map(|profile| profile.providers.len()),
             "accountCount": if self.group.is_some() { self.group_projection.accounts.len() } else { self.positions.len() },
             "groupId": self.group.as_ref().map(|group| &group.id), "groupName": self.group.as_ref().map(|group| &group.name),
-            "members": self.group.as_ref().map(|group| group.members.iter().map(|member| json!({
-                "id": member.id, "provider": member.provider, "model": member.model, "included": member.included,
-                "accountCount": member.accounts.len(),
-            })).collect::<Vec<_>>()) })
+            "members": self.group.as_ref().map(|group| group.members.iter().map(|member| {
+                let account_count = if member.account_scope() == config::MemberAccountScope::All {
+                    self.group_projection.accounts.iter()
+                        .filter(|account| account.get("routingMemberId").and_then(Value::as_str) == Some(member.id.as_str()))
+                        .count()
+                } else {
+                    member.accounts.len()
+                };
+                json!({
+                    "id": member.id, "provider": member.provider, "model": member.model, "included": member.included,
+                    "accountScope": member.account_scope(),
+                    "accountCount": account_count,
+                })
+            }).collect::<Vec<_>>()) })
     }
 }

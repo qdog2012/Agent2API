@@ -11,6 +11,7 @@ use axum::response::Response;
 use serde_json::{json, Value};
 
 use crate::server::core::compact_routing::{self, RequestFormat};
+use crate::server::core::safeguards;
 use crate::server::core::title_routing;
 use crate::server::core::key_scope::KeyScope;
 use crate::server::core::protocol::{anthropic, responses, native::{NativeRequest, WireProtocol}};
@@ -392,7 +393,10 @@ async fn responses_endpoint_inner(
                     source,
                     context,
                     pipeline::terminal::RESPONSES,
-                    move |chunk| machine.push(chunk),
+                    move |input| match input {
+                        pipeline::TransformInput::Chunk(chunk) => machine.push(chunk),
+                        pipeline::TransformInput::Eof => machine.finish(),
+                    },
                 );
                 // 收尾移交给响应流（守卫不再兜底；令牌保持登记到流结束）
                 guard.handoff();
@@ -476,15 +480,75 @@ pub async fn messages_endpoint(
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
+    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, false).await
+}
+
+/// POST /claude-desktop/v1/messages —— Claude Desktop 3P 专用入口：
+/// 先剥离 `[1m]` 后缀并无状态解码 `claude-*-a2a-<hex>x` 安全路由 ID，必要时为内置辅助角色做
+/// Key 权限内回退，其余协议翻译、选路、计费与记账完全复用 `/v1/messages`。
+pub(crate) async fn claude_desktop_messages_endpoint(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+) -> Response {
+    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, true).await
+}
+
+async fn messages_endpoint_inner(
+    state: ServerState,
+    mut headers: HeaderMap,
+    key_scope: Option<Extension<KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
+    body: Bytes,
+    desktop_mode: bool,
+) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
     let started_at = logging::now_ms();
-    // 请求来源客户端（UA 识别，见 `core::client`）：早失败路径与收尾记账共用
-    let source = pipeline::request_source(&headers, key_identity, client_ip);
-    let path = "/v1/messages";
-    let raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
+    // 请求来源客户端（专用入口 / UA 识别，见 `core::client`）：早失败路径与收尾记账共用
+    let path = if desktop_mode { "/claude-desktop/v1/messages" } else { "/v1/messages" };
+    let source = pipeline::request_source_at(
+        &headers,
+        if desktop_mode { path } else { "" },
+        key_identity,
+        client_ip,
+    );
+    let mut raw = match parse_object(&state, started_at, path, "anthropic", &body, &source) {
         Ok(value) => value,
         Err(response) => return response,
     };
+    if desktop_mode {
+        let raw_model = pipeline::model_field_text(&raw);
+        if !raw_model.is_empty() {
+            let store = state.store().clone();
+            let scope_clone = scope.clone();
+            let raw_model_owned = raw_model.clone();
+            if let Ok((resolved, used_fallback)) = crate::server::core::blocking::run(move || {
+                crate::server::core::claude_desktop_models::normalize_desktop_request_model(
+                    &raw_model_owned,
+                    &store,
+                    scope_clone.as_ref(),
+                )
+            }).await {
+                if !resolved.is_empty() && resolved != raw_model {
+                    if let Some(obj) = raw.as_object_mut() {
+                        obj.insert("model".to_string(), Value::String(resolved.clone()));
+                    }
+                    if used_fallback {
+                        logging::verbose(
+                            "[ClaudeDesktop]",
+                            &format!("辅助模型 {raw_model} 未在当前目录中，已回退到 {resolved}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let stream = raw.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let compact_client = compact_routing::client_for_request(&source.behavior_client, &raw, RequestFormat::Anthropic);
@@ -495,6 +559,15 @@ pub async fn messages_endpoint(
         super::request_prepare::SpecialRoute::title(title_routing::client_for_request(
             &source.behavior_client, &headers, &raw, false))
     };
+    // Claude Code Auto mode 服务器端安全检查：默认关闭；开启且命中 dangerous_tool_use 时
+    // 剥离请求体 safeguards 与 anthropic-beta 中的 dangerous-tool-use-2026-09-03，
+    // 保留其余 beta 标记，待上游响应完成后再调用分类器注入 safeguard_results。
+    let safeguard_plan = safeguards::prepare_request(
+        &mut raw,
+        &mut headers,
+        state.upstream().clone(),
+        scope.clone(),
+    );
     // 协议翻译
     let (native, mut chat_body) = match NativeRequest::prepare(WireProtocol::Anthropic, raw.clone()) {
         Ok(body) => body,
@@ -612,7 +685,29 @@ pub async fn messages_endpoint(
         }
     };
     match outcome {
-        Ok(ForwardOutcome::Native(response)) => native_response::respond(response, context, &mut guard),
+        Ok(ForwardOutcome::Native(mut response)) => {
+            if let Some(plan) = safeguard_plan {
+                let is_ok = (200..300).contains(&response.status);
+                if is_ok && response.protocol == WireProtocol::Anthropic {
+                    match &mut response.body {
+                        crate::server::core::upstream::native::NativeBody::Json(body) => {
+                            Box::pin(plan.inject_non_streaming(body)).await;
+                        }
+                        crate::server::core::upstream::native::NativeBody::Stream(_) => {
+                            if let crate::server::core::upstream::native::NativeBody::Stream(source) = std::mem::replace(
+                                &mut response.body,
+                                crate::server::core::upstream::native::NativeBody::Json(Value::Null),
+                            ) {
+                                response.body = crate::server::core::upstream::native::NativeBody::Stream(
+                                    plan.wrap_anthropic_sse_stream(source),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            native_response::respond(response, context, &mut guard)
+        }
         Ok(ForwardOutcome::Stream { status, stream: source }) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
             let model = requested_model.clone();
@@ -623,8 +718,15 @@ pub async fn messages_endpoint(
                     source,
                     context,
                     pipeline::terminal::ANTHROPIC,
-                    move |chunk| machine.push(chunk),
+                    move |input| match input {
+                        pipeline::TransformInput::Chunk(chunk) => machine.push(chunk),
+                        pipeline::TransformInput::Eof => machine.finish(),
+                    },
                 );
+                let transformed = match safeguard_plan {
+                    Some(plan) if status.is_success() => plan.wrap_anthropic_sse_stream(transformed),
+                    _ => transformed,
+                };
                 // 收尾移交给响应流（守卫不再兜底；令牌保持登记到流结束）
                 guard.handoff();
                 return sse_response(status, transformed);
@@ -632,7 +734,12 @@ pub async fn messages_endpoint(
             let mut collector = anthropic::AnthropicCollector::new();
             collect_stream(source, &context.telemetry, &mut |chunk| collector.push(chunk)).await;
             collector.finish();
-            let body = collector.into_response(&model);
+            let mut body = collector.into_response(&model);
+            if let Some(plan) = safeguard_plan {
+                if status.is_success() {
+                    Box::pin(plan.inject_non_streaming(&mut body)).await;
+                }
+            }
             // 响应正文在记账前定稿（完整 JSON 文本；序列化失败或调试模式
             // 关着给 None，见 `capture_raw_json`）
             let context = RecordContext {
@@ -645,7 +752,10 @@ pub async fn messages_endpoint(
             json_response(body)
         }
         Ok(ForwardOutcome::Completion { body: chat }) => {
-            let response = anthropic::anthropic_from_chat(&chat, &requested_model);
+            let mut response = anthropic::anthropic_from_chat(&chat, &requested_model);
+            if let Some(plan) = safeguard_plan {
+                Box::pin(plan.inject_non_streaming(&mut response)).await;
+            }
             let context = RecordContext {
                 raw_response: pipeline::capture_raw_json(&response),
                 ..context

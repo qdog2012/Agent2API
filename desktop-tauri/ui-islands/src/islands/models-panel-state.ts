@@ -247,13 +247,14 @@ export function visibilityOf(model: ManageModel): 'visible' | 'hidden' | 'undecl
  * 列的 key 用表格里既有的 `data-col`（table-columns.js 的列宽登记与表头 th 同名）。
  * 方案 A 精简 6 列默认视图（选择 / 上游模型 / 成本 / 规格与能力 / 模型映射 / 操作），
  * 倍率 / 可见性 / 来源默认折叠进成本列与名称异常微标，用户可在列设置里随时单独展开。
- * schemaVersion 升至 2，自动把老用户的 10 列缓存迁移到精简默认配置。
+ * schemaVersion 升至 3，新增「行为指纹」列并自动迁移老用户的列缓存。
  */
-const COLUMNS_SCHEMA_VERSION = 2
+const COLUMNS_SCHEMA_VERSION = 3
 
 const COLUMNS: ColumnDecl[] = [
   { key: 'check', label: t('选择'), align: 'center' },
   { key: 'model', label: t('上游模型'), locked: true },
+  { key: 'fingerprint', label: t('行为指纹'), align: 'center', legacyAlign: 'left' },
   { key: 'rate', label: t('倍率'), align: 'center', legacyAlign: 'left', visible: false },
   { key: 'pricing', label: t('成本'), align: 'center', legacyAlign: 'left' },
   { key: 'visibility', label: t('可见性'), align: 'center', legacyAlign: 'left', visible: false },
@@ -826,10 +827,15 @@ export async function writeRemoveMapping(provider: string, alias: string, target
   return enqueueWrite(() => api.removeModelMapping(alias, target, provider))
 }
 
-export async function writeAddModel(provider: string, id: string, protocol?: string): Promise<unknown> {
+export async function writeAddModel(
+  provider: string,
+  id: string,
+  protocol?: string,
+  imagesEditStyle?: string,
+): Promise<unknown> {
   const error = addModelError(provider, id)
   if (error) throw new Error(error)
-  if (customSource.isCustom(provider)) return customSource.addModel(provider, id, protocol)
+  if (customSource.isCustom(provider)) return customSource.addModel(provider, id, protocol, imagesEditStyle)
   const api = shared().workbuddyDesktop
   if (!api) throw new Error(t('后端桥不可用'))
   return enqueueWrite(() => api.addCustomModel(provider, id))
@@ -838,6 +844,15 @@ export async function writeAddModel(provider: string, id: string, protocol?: str
 export async function writeModelProtocol(provider: string, id: string, protocol: string | null): Promise<unknown> {
   if (!customSource.isCustom(provider)) throw new Error(t('仅自定义提供商支持按模型设置请求协议'))
   return customSource.setModelProtocol(provider, id, protocol)
+}
+
+export async function writeModelImagesEditStyle(
+  provider: string,
+  id: string,
+  imagesEditStyle: string | null,
+): Promise<unknown> {
+  if (!customSource.isCustom(provider)) throw new Error(t('仅自定义提供商支持按模型设置图片编辑格式'))
+  return customSource.setModelImagesEditStyle(provider, id, imagesEditStyle)
 }
 
 export async function writeRemoveModel(provider: string, id: string): Promise<unknown> {
@@ -896,15 +911,45 @@ export function rowEnabled(model: ManageModel): boolean {
   return bindingsOf(model).some(binding => binding.enabled !== false)
 }
 
-/**
- * 某一行的全部绑定（照抄 OmniProxy 的映射 chips）：默认绑定（alias == target）由模型行现造，
- * 其余按 target + 提供商匹配。同一对外名在多家出现是主备关系，所以每行的 chips 只属于自己
- * 那行（带 provider 精确匹配；旧版全局条目 provider 缺失，对任何家都命中）。
- */
+/** 某一行的全部绑定：用目标模型建 O(1) 索引，避免筛选/排序/渲染时重复 O(N×M) 扫描。 */
+let cachedMappingsSource: ManageMapping[] | null = null
+let cachedMappingsByTarget = new Map<string, ManageMapping[]>()
+
+function mappingsForTarget(target: string): ManageMapping[] {
+  const list = mappings()
+  if (list !== cachedMappingsSource) {
+    cachedMappingsSource = list
+    const next = new Map<string, ManageMapping[]>()
+    for (const item of list) {
+      const key = norm(item.target)
+      const bucket = next.get(key)
+      if (bucket) bucket.push(item)
+      else next.set(key, [item])
+    }
+    cachedMappingsByTarget = next
+  }
+  return cachedMappingsByTarget.get(norm(target)) || []
+}
+
+let cachedModelsSource: ManageModel[] | null = null
+let cachedModelsByKey = new Map<string, ManageModel>()
+
+export function modelLookup(providerId: string, id: string): ManageModel | undefined {
+  const list = models()
+  if (list !== cachedModelsSource) {
+    cachedModelsSource = list
+    const next = new Map<string, ManageModel>()
+    for (const item of list) {
+      next.set(`${norm(item.provider)}\u0000${norm(item.id)}`, item)
+    }
+    cachedModelsByKey = next
+  }
+  return cachedModelsByKey.get(`${norm(providerId)}\u0000${norm(id)}`)
+}
+
 export function bindingsOf(model: ManageModel): Binding[] {
   const provider = model.provider || ''
-  const matched = mappings().filter(mapping => same(mapping.target, model.id)
-    && (!mapping.provider || same(mapping.provider, provider)))
+  const matched = mappingsForTarget(model.id).filter(mapping => !mapping.provider || same(mapping.provider, provider))
   const unique = new Map<string, ManageMapping>()
   for (const binding of matched) {
     const key = String(binding.alias).trim()
@@ -974,12 +1019,16 @@ export function setSourceFilter(next: string): void {
   saveFilters({ source: value })
 }
 
+let searchSaveTimer: ReturnType<typeof setTimeout> | undefined
+
 export function setSearch(next: string): void {
   filtersTouched = true
   patch({ search: next })
-  // 各敲一个字写一次 localStorage，量小无感（搜索框是受控的：整张表跟着搜索词重画，
-  // 与旧实现每敲一个字 innerHTML 重画一次同一量级）
-  saveFilters({ search: next })
+  if (searchSaveTimer) clearTimeout(searchSaveTimer)
+  searchSaveTimer = setTimeout(() => {
+    searchSaveTimer = undefined
+    saveFilters({ search: next })
+  }, 250)
 }
 
 /**

@@ -5,6 +5,8 @@
 //! 尚未执行的账号，不提前执行未来安排。执行前落账号尝试标记，避免中途退出后重复主轮。
 //! 各提供商的专属窗口、补签点与活动重试分别计算，配置与 CRUD 在 `core::checkin_schedules`。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -176,6 +178,7 @@ pub fn checkin_providers() -> Vec<String> {
         .iter()
         .filter(|id| {
             !crate::server::core::plugin_host::serves_provider(id)
+                || crate::server::core::plugin_host::is_switching(id)
                 || plugin_supports_daily_checkin(id)
         })
         .map(|id| id.to_string())
@@ -206,8 +209,9 @@ pub fn checkin_providers() -> Vec<String> {
             continue;
         }
         // 已运行且明确关闭每日签到的插件不再沿用历史缓存（避免下架后仍留空条目），
-        // 仅在插件未加载/停用时保留范围设置。
+        // 仅在插件未加载/停用或正在热更新切换时保留范围设置。
         if crate::server::core::plugin_host::serves_provider(&id)
+            && !crate::server::core::plugin_host::is_switching(&id)
             && !plugin_supports_daily_checkin(&id)
         {
             continue;
@@ -290,6 +294,7 @@ pub fn known_schedule_targets() -> Vec<String> {
             continue;
         }
         if crate::server::core::plugin_host::serves_provider(provider)
+            && !crate::server::core::plugin_host::is_switching(provider)
             && !crate::server::core::plugin_host::has_campaign_rewards(provider)
         {
             continue;
@@ -308,15 +313,17 @@ pub fn known_schedule_targets() -> Vec<String> {
 /// 会让这一家的勾选框再也取消不掉（读完就补回来，界面上表现为「取消勾选没反应」）。
 /// 所以补齐只做一次，靠配置里的版本号记账；版本一旦写上去，用户之后再取消勾选
 /// 就真的生效了。执行点见 `checkin_schedules::extend_providers_once`。
-pub const PROVIDERS_VERSION: i64 = 6;
+pub const PROVIDERS_VERSION: i64 = 7;
 
 /// 「哪一版加入的家」——条目清单的版本低于它 = 这家还没被提供过 ⇒ 补进去。
 /// 版本 1 = 多条目改造上线时的形态（9 家；`qoder-intl` 由 `normalize_providers`
 /// 的存量兼容规则跟着 `qoder` 带上，不在这里重复登记）。
 /// 版本 3 = 智谱清言；版本 4 = ModelScope 的两个站点与 AtomCode；
 /// 版本 5 = LobsterAI（两条 provider PR 各自用了一个号，合起来取并集）；
-/// 版本 6 曾用于 ZCode 两站点，现已因官方赠送套餐活动下架从签到清单移除。
-const PROVIDERS_ADDED_IN: [(&str, i64); 7] = [
+/// 版本 6 曾用于 ZCode 两站点，现已因官方赠送套餐活动下架从签到清单移除；
+/// 版本 7 = WorkBuddy 国际版一次性补回（修复历史热更新切换期误洗掉范围后，
+/// 存量计划无法自动恢复导致定时补签缺失的问题，见 issue #964）。
+const PROVIDERS_ADDED_IN: [(&str, i64); 8] = [
     ("officeace", 2),
     ("codearts", 2),
     ("chatglm", 3),
@@ -324,6 +331,7 @@ const PROVIDERS_ADDED_IN: [(&str, i64); 7] = [
     ("modelscope-intl", 4),
     ("atomcode", 4),
     ("lobsterai", 5),
+    ("workbuddy-intl", 7),
 ];
 
 /// 版本 `version` 之后才加入清单的家（按注册顺序）。空数组 = 这一版没有新家，
@@ -384,6 +392,62 @@ pub(crate) fn normalize_providers_with(value: Option<&Value>, known: &[String]) 
     picked
 }
 
+fn valid_plugin_provider_id(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider.len() <= 128
+        && provider
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"-_.".contains(&ch))
+        && !provider.starts_with(crate::server::core::custom_providers::ID_PREFIX)
+        && !crate::server::core::providers::availability::is_suspended(provider)
+}
+
+/// 插件未加载时仍需在读写/保存中保留的目标：
+/// - 限时活动（`campaign:<provider>`）：只要该插件此刻未在线即保留；
+/// - 每日签到插件（`<provider>`）：只要该插件此刻未在线，且不是已知仅内置且无每日签到的身份，即保留。
+pub(crate) fn is_preserved_unloaded_target(target_id: &str) -> bool {
+    let (kind, provider) = checkin_schedules::target::parse(target_id);
+    if !valid_plugin_provider_id(provider)
+        || crate::server::core::plugin_host::serves_provider(provider)
+    {
+        return false;
+    }
+    match kind {
+        checkin_schedules::target::TargetKind::Campaign => true,
+        checkin_schedules::target::TargetKind::Daily => {
+            crate::server::core::providers::kind_from_id(provider).is_none()
+                || CHECKIN_PROVIDERS.contains(&provider)
+                || matches!(provider, "monkeycode" | "monkeycode-intl")
+        }
+    }
+}
+
+/// 合并在线白名单与「暂未加载但仍应保留」的目标（来自旧条目或本次提交列表）。
+pub(crate) fn known_schedule_targets_with_preserved(
+    existing: Option<&[String]>,
+    submitted: Option<&[Value]>,
+) -> Vec<String> {
+    let mut known = known_schedule_targets();
+    let mut push_preserved = |candidate: &str| {
+        if !known.iter().any(|existing_id| existing_id == candidate)
+            && is_preserved_unloaded_target(candidate)
+        {
+            known.push(candidate.to_string());
+        }
+    };
+    if let Some(items) = existing {
+        for item in items {
+            push_preserved(item);
+        }
+    }
+    if let Some(items) = submitted {
+        for item in items.iter().filter_map(Value::as_str) {
+            push_preserved(item);
+        }
+    }
+    known
+}
+
 pub(crate) fn normalize_schedule_targets_with(
     value: Option<&Value>,
     known: &[String],
@@ -398,14 +462,8 @@ pub(crate) fn normalize_schedule_targets_with(
                 .cloned()
                 .collect();
             for item in list.iter().filter_map(Value::as_str) {
-                if !checkin_schedules::target::is_campaign(item)
-                    || result.iter().any(|existing| existing == item)
-                {
-                    continue;
-                }
-                let provider = checkin_schedules::target::provider_id(item);
-                if !provider.is_empty()
-                    && !crate::server::core::plugin_host::serves_provider(provider)
+                if !result.iter().any(|existing| existing == item)
+                    && is_preserved_unloaded_target(item)
                 {
                     result.push(item.to_string());
                 }
@@ -453,6 +511,9 @@ pub struct AutoCheckinConfigError {
 
 /// run 路由「正在执行中」的状态码：与 Node 的 AutoCheckinConfigError 一致为 400
 pub const CHECKIN_BUSY_STATUS: i32 = 400;
+
+/// 「正在执行中」的文案：`/api/auto-checkin/run`、条目的「立即执行」与手动批量签到三处同一句
+pub const CHECKIN_BUSY_MESSAGE: &str = "签到正在执行中，请稍候";
 
 impl AutoCheckinConfigError {
     fn new(message: impl Into<String>) -> Self {
@@ -616,6 +677,10 @@ struct Inner {
     task: Option<tokio::task::JoinHandle<()>>,
     /// 停机标志：stop() 置位后循环退出（幂等；再次 start 会重置）
     stopped: Arc<AtomicBool>,
+    /// 正在跑的手动批量那一轮的叫停标志；没有手动批量在跑时是 `None`
+    manual_cancel: Option<checkin::CancelFlag>,
+    /// 最近一轮后台手动批量的状态（跑完后留着汇总，直到下一轮开始）
+    manual_job: Option<Arc<ManualJobState>>,
 }
 
 /// 定时签到服务句柄：内部一把锁 + Clone，与 update / models 同构。
@@ -630,10 +695,10 @@ pub struct AutoCheckin {
     inner: Arc<Mutex<Inner>>,
 }
 
-/// 抢到「执行中」标记的守卫：无论正常返回还是中途被取消（任务 abort），
-/// Drop 时都会把 running 复位 —— 对应 Node 的 `finally { running = false }`，
-/// 同时避免 abort 把 running 永久卡在 true。
-struct RunningGuard {
+/// 抢到「执行中」标记的守卫：无论正常返回还是中途被取消（任务 abort、
+/// 请求被断开），Drop 时都会把 running 复位 —— 对应 Node 的
+/// `finally { running = false }`，同时避免 abort 把 running 永久卡在 true。
+pub(crate) struct RunningGuard {
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -642,6 +707,84 @@ impl Drop for RunningGuard {
         match self.inner.lock() {
             Ok(mut guard) => guard.running = false,
             Err(poisoned) => poisoned.into_inner().running = false,
+        }
+    }
+}
+
+/// 手动批量那一轮的凭据：占着「执行中」标记，并带着这一轮的叫停标志。
+///
+/// 活到执行体结束为止 —— 跑完、出错、或者请求被取消执行体半路被丢，都算。
+pub(crate) struct ManualBatch {
+    claim: RunningGuard,
+    cancel: checkin::CancelFlag,
+}
+
+impl ManualBatch {
+    /// 交给执行体的控制项：带时间预算，可被叫停。
+    pub(crate) fn control(&self) -> checkin::BatchControl {
+        checkin::BatchControl::within(checkin::MANUAL_BATCH_BUDGET).cancellable(self.cancel.clone())
+    }
+
+    /// 这一轮的叫停标志：自己拼控制项的调用方用（后台一轮不设 45 秒预算，另报进度）。
+    pub(crate) fn cancel_flag(&self) -> checkin::CancelFlag {
+        self.cancel.clone()
+    }
+}
+
+/// 后台一轮的总时长上限：后台任务不受管理请求超时约束，但也不能让一轮卡死的签到
+/// 永远占着「执行中」标记。
+const MANUAL_JOB_TIME_CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// 后台一轮的状态：进度与跑完后的汇总。留在句柄上直到下一轮开始 —— 界面晚一步来取也取得到。
+pub(crate) struct ManualJobState {
+    progress: Arc<checkin::Progress>,
+    started_at: i64,
+    /// 跑完后的汇总（与同步接口的应答同形）；还在跑时是 `None`
+    result: Mutex<Option<Value>>,
+}
+
+impl ManualJobState {
+    fn status(&self) -> Value {
+        let result = self.result.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        let (total, done, failed) = self.progress.snapshot();
+        json!({
+            "running": result.is_none(),
+            "startedAt": self.started_at,
+            "done": done,
+            "total": total,
+            "failed": failed,
+            "result": result,
+        })
+    }
+}
+
+impl Drop for ManualBatch {
+    /// 先注销叫停标志，再放开「执行中」标记（字段在 Drop 之后按声明顺序释放）——
+    /// 注销之后叫停接口如实回「没有可叫停的」。
+    fn drop(&mut self) {
+        let mut inner = match self.claim.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner
+            .manual_cancel
+            .as_ref()
+            .is_some_and(|flag| flag.is_same(&self.cancel))
+        {
+            inner.manual_cancel = None;
+        }
+    }
+}
+
+/// 后台任务的收尾保险：执行体万一 panic，也留下一句「异常结束」，
+/// 免得界面对着一个永远「在跑」的状态轮询。
+struct FinishJob(Arc<ManualJobState>);
+
+impl Drop for FinishJob {
+    fn drop(&mut self) {
+        let mut result = self.0.result.lock().unwrap_or_else(|error| error.into_inner());
+        if result.is_none() {
+            *result = Some(json!({ "error": "签到任务异常结束" }));
         }
     }
 }
@@ -655,8 +798,66 @@ impl AutoCheckin {
                 running: false,
                 task: None,
                 stopped: Arc::new(AtomicBool::new(false)),
+                manual_cancel: None,
+                manual_job: None,
             })),
         }
+    }
+
+    /// 起一轮后台手动批量：立刻返回这一轮的状态，执行体在后台任务里跑。
+    ///
+    /// `run` 收到这一轮的控制项（可叫停、报进度、不设 45 秒预算）、交出执行体；
+    /// 放进箱子是因为它要进后台任务。已经有一轮在跑回 `Err`。
+    pub(crate) fn start_manual_job<F>(&self, run: F) -> Result<Value, &'static str>
+    where
+        F: FnOnce(
+                checkin::BatchControl,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, checkin::CheckinError>> + Send>>
+            + Send
+            + 'static,
+    {
+        let Some(batch) = self.try_start_manual_batch() else {
+            return Err(CHECKIN_BUSY_MESSAGE);
+        };
+        let progress = Arc::new(checkin::Progress::default());
+        let control = checkin::BatchControl::within(MANUAL_JOB_TIME_CAP)
+            .cancellable(batch.cancel_flag())
+            .reporting(progress.clone());
+        let state = Arc::new(ManualJobState {
+            progress,
+            started_at: logging::now_ms(),
+            result: Mutex::new(None),
+        });
+        self.lock().manual_job = Some(state.clone());
+        let status = state.status();
+        let task = run(control);
+        crate::spawn_task(async move {
+            let finish = FinishJob(state.clone());
+            let summary = match task.await {
+                Ok(summary) => summary,
+                Err(error) => json!({ "error": error.message, "status": error.status_code }),
+            };
+            // 先放开「执行中」标记、注销叫停标志，再落结果：状态说「没在跑」的时候，
+            // 下一轮一定起得来
+            drop(batch);
+            *state.result.lock().unwrap_or_else(|error| error.into_inner()) = Some(summary);
+            drop(finish);
+        });
+        Ok(status)
+    }
+
+    /// 后台一轮的状态；没起过时是「没在跑、也没有结果」。
+    pub fn manual_job_status(&self) -> Value {
+        self.lock()
+            .manual_job
+            .as_deref()
+            .map(ManualJobState::status)
+            .unwrap_or_else(|| {
+                json!({
+                    "running": false, "startedAt": 0, "done": 0, "total": 0, "failed": 0,
+                    "result": Value::Null,
+                })
+            })
     }
 
     /// 取锁；锁中毒（持锁 panic）不致命，接管内部数据继续用
@@ -671,6 +872,43 @@ impl AutoCheckin {
     /// 是否正在执行签到（getState().running）
     fn is_running(&self) -> bool {
         self.lock().running
+    }
+
+    /// 抢「执行中」标记：抢到返回守卫（Drop 时复位），已经有签到在跑返回 `None`。
+    ///
+    /// 定时那一侧（`fire_scoped` / `fire_planned`）与面板上的手动批量签到
+    /// （`api::accounts`）共用这一把：谁先抢到谁跑，另一边按「上一次仍在执行」
+    /// 跳过本轮。
+    pub(crate) fn try_claim(&self) -> Option<RunningGuard> {
+        let mut inner = self.lock();
+        if inner.running {
+            return None;
+        }
+        inner.running = true;
+        Some(RunningGuard {
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// 开一轮手动批量：抢「执行中」标记，并把这一轮的叫停标志登记到句柄上
+    /// （`cancel_manual_batch` 找得到它）。已经有一轮在跑返回 `None`。
+    pub(crate) fn try_start_manual_batch(&self) -> Option<ManualBatch> {
+        let claim = self.try_claim()?;
+        let cancel = checkin::CancelFlag::new();
+        self.lock().manual_cancel = Some(cancel.clone());
+        Some(ManualBatch { claim, cancel })
+    }
+
+    /// 叫停正在跑的手动批量。没有手动批量在跑时什么都不做，返回 `false` ——
+    /// 定时签到那一轮不归这里管（它跑到自己的计划为止）。
+    pub fn cancel_manual_batch(&self) -> bool {
+        match self.lock().manual_cancel.clone() {
+            Some(cancel) => {
+                cancel.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     // ─── 设置 ───────────────────────────────────────────────
@@ -726,7 +964,7 @@ impl AutoCheckin {
                 let Some(list) = value.as_array() else {
                     return Err(AutoCheckinConfigError::new("providers 必须是字符串数组"));
                 };
-                let known = known_schedule_targets();
+                let known = known_schedule_targets_with_preserved(None, Some(list));
                 let picked: Vec<Value> = known
                     .iter()
                     .filter(|id| list.iter().any(|item| item.as_str() == Some(id.as_str())))

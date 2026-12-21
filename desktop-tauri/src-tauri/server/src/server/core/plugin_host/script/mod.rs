@@ -36,8 +36,8 @@ pub use operations::{bind_alias, change, dismiss_error, install, operation, reco
 pub(super) use protocol::{close as close_stream, open as open_stream, push as push_stream};
 pub(super) use runtime::{host, observe_concurrency, package_for_provider, registered_label};
 pub use runtime::{
-    badge_snapshot, concurrency_default, known_provider, provider_icons, provider_state, snapshot,
-    snapshot_installed, snapshot_store, start, store_counts,
+    badge_snapshot, concurrency_default, installed_provider, known_provider, provider_icons,
+    provider_state, snapshot, snapshot_installed, snapshot_store, start, store_counts,
 };
 pub use updates::check as check_updates;
 pub(crate) use updates::{refresh_outcomes as refresh_update_outcomes, snapshot as updates_snapshot};
@@ -46,6 +46,9 @@ pub(crate) use model_catalog::refresh_if_active as refresh_model_catalog_if_acti
 pub fn refresh_catalog() -> serde_json::Value {
     catalog::wake(true);
     catalog::status()
+}
+pub(crate) fn refresh_catalog_on_page_open() {
+    catalog::wake_for_page_open();
 }
 pub(super) use trace::{
     find as capture_for_trace, note_upstream_request_id as note_upstream_request_id_for_trace,
@@ -100,7 +103,8 @@ fn script_files() -> &'static [(&'static str, &'static str)] {
         ("login-prompts.mjs", include_str!("host/login-prompts.mjs")),
         ("login-network.mjs", include_str!("host/login-network.mjs")),
         ("models.mjs", include_str!("host/models.mjs")),
-        ("provider.mjs", include_str!("host/provider.mjs")),
+        ("images.mjs", include_str!("host/images.mjs")),
+    ("provider.mjs", include_str!("host/provider.mjs")),
         ("gemini.mjs", include_str!("host/gemini.mjs")),
         ("request.mjs", include_str!("host/request.mjs")),
         ("errors.mjs", include_str!("host/errors.mjs")),

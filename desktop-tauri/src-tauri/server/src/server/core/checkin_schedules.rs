@@ -43,6 +43,8 @@ use crate::server::core::auto_checkin::times;
 
 pub mod account_plan;
 pub mod target;
+#[cfg(test)]
+mod tests;
 
 /// 条目上限：再多列表难以扫读，定点签到的语义也不需要更多
 pub const MAX_SCHEDULES: usize = 10;
@@ -310,24 +312,16 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
     }
     let existing_entry = existing.map(|index| normalize_schedule(&entries[index]))
         .or_else(|| (!stored_key_exists() && id == DEFAULT_SCHEDULE_ID).then(legacy_schedule));
-    // 范围：每日签到 + 限时活动（去重、按注册顺序），同时保留旧条目中插件暂未加载的项。
-    let list_value = payload.get("providers");
-    let mut known = auto_checkin::known_schedule_targets();
-    if let Some(old) = &existing_entry {
-        for item in &old.providers {
-            if target::is_campaign(item)
-                && !known.iter().any(|existing_id| existing_id == item)
-                && !crate::server::core::plugin_host::serves_provider(target::provider_id(item))
-            {
-                known.push(item.clone());
-            }
-        }
-    }
+    // 范围：每日签到 + 限时活动（去重、按注册顺序），同时保留旧条目与本次提交中插件暂未加载的项。
+    let list_array = payload.get("providers").and_then(Value::as_array).map(Vec::as_slice);
+    let known = auto_checkin::known_schedule_targets_with_preserved(
+        existing_entry.as_ref().map(|old| old.providers.as_slice()),
+        list_array,
+    );
     let picked: Vec<String> = known
         .iter()
         .filter(|id| {
-            list_value
-                .and_then(Value::as_array)
+            list_array
                 .map(|items| items.iter().any(|item| item.as_str() == Some(id.as_str())))
                 .unwrap_or(false)
         })
@@ -436,6 +430,10 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
         let current = index.map(|index| normalize_schedule(&entries[index]))
             .or_else(|| (!state.contains_key("schedules") && schedule.id == DEFAULT_SCHEDULE_ID).then(|| legacy_schedule_of(state)));
         let mut schedule = schedule;
+        let current_providers = current
+            .as_ref()
+            .map(|entry| entry.providers.clone())
+            .unwrap_or_default();
         if let Some(current) = current {
             if payload.get("enabled").is_none() { schedule.enabled = current.enabled; }
             if payload.get("providerTimes").is_none() { schedule.provider_times = current.provider_times; }
@@ -448,29 +446,29 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
             schedule.account_plan = current.account_plan;
             schedule.last_result = current.last_result;
         }
-        let campaign_ids: Vec<String> = schedule
-            .providers
-            .iter()
-            .filter(|item| target::is_campaign(item))
-            .map(|item| target::provider_id(item).to_string())
-            .filter(|provider| !provider.is_empty())
-            .collect();
-        if !campaign_ids.is_empty() {
-            let mut seen: Vec<String> = state
-                .get("campaignTargetsSeen")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            for provider in campaign_ids {
-                if !seen.contains(&provider) {
-                    seen.push(provider);
-                }
-            }
-            state.insert("campaignTargetsSeen".to_string(), json!(seen));
-        }
+        append_seen_ids(
+            state,
+            "campaignTargetsSeen",
+            schedule
+                .providers
+                .iter()
+                .filter(|item| target::is_campaign(item))
+                .map(|item| target::provider_id(item).to_string())
+                .filter(|provider| !provider.is_empty()),
+        );
+        append_seen_ids(
+            state,
+            "pluginProvidersSeen",
+            schedule
+                .providers
+                .iter()
+                .chain(current_providers.iter())
+                .filter(|item| {
+                    !target::is_campaign(item)
+                        && !auto_checkin::CHECKIN_PROVIDERS.contains(&item.as_str())
+                })
+                .cloned(),
+        );
         match index {
             Some(index) => entries[index] = to_value(&schedule),
             None => entries.push(to_value(&schedule)),
@@ -479,6 +477,34 @@ pub fn upsert(payload: &Value) -> Result<Schedule, String> {
         outcome = Ok(schedule);
     });
     outcome
+}
+
+fn append_seen_ids(
+    state: &mut Map<String, Value>,
+    key: &str,
+    ids: impl IntoIterator<Item = String>,
+) {
+    let incoming: Vec<String> = ids.into_iter().collect();
+    if incoming.is_empty() {
+        return;
+    }
+    let mut seen: Vec<String> = state
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let before = seen.len();
+    for id in incoming {
+        if !seen.contains(&id) {
+            seen.push(id);
+        }
+    }
+    if seen.len() != before {
+        state.insert(key.to_string(), json!(seen));
+    }
 }
 
 /// 删除一条条目。删除合成条目（或最后一条）写 `[]`：条目键自此存在，
@@ -549,16 +575,24 @@ pub fn mark_result(id: &str, result: Option<Value>) {
     });
 }
 
-/// 改一条条目的去重状态（只动 `apply` 碰的字段）。
-/// 条目键不存在（老配置）且删的是默认条目时落到旧字段，不引入结构变更。
+/// 改一条条目的运行态去重与排程进度（只更新运行时状态字段，绝不覆写用户已保存的
+/// `providers` / `providerTimes` / 时刻等配置字段，避免插件切换期或瞬时异常洗掉范围）。
+/// 条目键不存在（老配置）且改的是默认条目时落到旧字段，不引入结构变更。
 fn patch_entry<F: FnOnce(&mut Schedule)>(id: &str, apply: F) {
+    const RUNTIME_KEYS: [&str; 5] = [
+        "accountPlan",
+        "lastFiredDate",
+        "lastFiredProviders",
+        "lastRetriedProviders",
+        "lastResult",
+    ];
     auto_checkin::update_state(|state| {
         if !state.contains_key("schedules") {
             if id != DEFAULT_SCHEDULE_ID { return; }
             let mut schedule = legacy_schedule_of(state);
             apply(&mut schedule);
             let value = to_value(&schedule);
-            for key in ["accountPlan", "lastFiredDate", "lastFiredProviders", "lastRetriedProviders", "lastResult"] {
+            for key in RUNTIME_KEYS {
                 state.insert(key.to_string(), value[key].clone());
             }
             return;
@@ -567,7 +601,15 @@ fn patch_entry<F: FnOnce(&mut Schedule)>(id: &str, apply: F) {
         let Some(index) = entries.iter().position(|raw| raw.get("id").and_then(Value::as_str) == Some(id)) else { return; };
         let mut schedule = normalize_schedule(&entries[index]);
         apply(&mut schedule);
-        entries[index] = to_value(&schedule);
+        let value = to_value(&schedule);
+        match entries[index].as_object_mut() {
+            Some(object) => {
+                for key in RUNTIME_KEYS {
+                    object.insert(key.to_string(), value[key].clone());
+                }
+            }
+            None => entries[index] = value,
+        }
         state.insert("schedules".to_string(), Value::Array(entries));
     });
 }
@@ -589,14 +631,16 @@ fn providers_version() -> i64 {
         .unwrap_or(1)
 }
 
-/// 清单按注册顺序归一（只留认识的家、去重，同时保留限时活动项）
+/// 清单按注册顺序归一（只留认识的家、去重，同时保留未加载插件项与限时活动项）
 fn ordered_providers(picked: &[String]) -> Vec<String> {
     let mut ordered: Vec<String> = auto_checkin::known_schedule_targets()
         .into_iter()
         .filter(|id| picked.iter().any(|item| item == id))
         .collect();
     for item in picked {
-        if target::is_campaign(item) && !ordered.iter().any(|existing| existing == item) {
+        if auto_checkin::is_preserved_unloaded_target(item)
+            && !ordered.iter().any(|existing| existing == item)
+        {
             ordered.push(item.clone());
         }
     }
@@ -678,6 +722,7 @@ pub fn extend_plugin_providers_once() -> bool {
         .iter()
         .filter(|id| {
             !crate::server::core::plugin_host::serves_provider(id)
+                || crate::server::core::plugin_host::is_switching(id)
                 || auto_checkin::plugin_supports_daily_checkin(id)
         })
         .cloned()

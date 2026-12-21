@@ -6,13 +6,23 @@ import { summarizeNetworkError } from './updates'
 
 export type PluginOpenExternal = (url: string) => void | Promise<void>
 
+function normalizeGitHubRepository(raw?: string | null): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed) return null
+  const stripped = trimmed
+    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '')
+  return /^[a-z\d_-][a-z\d._-]*\/[a-z\d_-][a-z\d._-]*$/i.test(stripped) ? stripped : null
+}
+
 export function ScriptRepository({ item, onOpenExternal, t }: {
   item: ScriptCatalogInfo
   onOpenExternal?: PluginOpenExternal
   t: PluginTranslate
 }) {
-  const repository = item.repository?.trim()
-  if (!repository || !/^[a-z\d_-][a-z\d._-]*\/[a-z\d_-][a-z\d._-]*$/i.test(repository)) return null
+  const repository = normalizeGitHubRepository(item.repository)
+  if (!repository) return null
   const url = `https://github.com/${repository}`
   const stars = typeof item.stars === 'number' && Number.isFinite(item.stars) && item.stars >= 0 ? item.stars : null
   const updated = item.starsAt ? t('Star 更新于 {time}', { time: new Date(item.starsAt).toLocaleString() }) : undefined
@@ -63,7 +73,8 @@ export function ScriptCatalogStatus({ catalog, request, refresh, disabled, t }: 
   const now = Date.now()
   const retryAt = [catalog.marketRetryAt, catalog.githubRetryAt].filter((value): value is number => Boolean(value && value > now))
   const problems = [
-    catalog.marketError ? { prefix: t('Magpie 官方名单'), ...summarizeNetworkError(catalog.marketError, t) } : null,
+    catalog.catalogWarning ? { prefix: '', ...summarizeNetworkError(catalog.catalogWarning, t) } : null,
+    catalog.marketError ? { prefix: t('Magpie 插件'), ...summarizeNetworkError(catalog.marketError, t) } : null,
     catalog.githubError ? { prefix: 'GitHub', ...summarizeNetworkError(catalog.githubError, t) } : null,
     error ? { prefix: '', ...summarizeNetworkError(error, t) } : null,
   ].filter((item): item is { prefix: string; summary: string; detail: string } => Boolean(item && item.summary))

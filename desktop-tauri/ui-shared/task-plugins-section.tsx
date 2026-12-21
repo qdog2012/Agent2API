@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { ScriptRepository } from './plugins-script-catalog'
 import {
   Alert,
   AlertDialog,
@@ -45,6 +46,7 @@ import {
   PluginSectionHeading,
   PluginSettingsButton,
   PluginSourceFilterSelect,
+  parsePluginPublishedAtMs,
   PluginStoreItem,
   resolveInstalledSourceMeta,
   resolveStoreSourceMeta,
@@ -67,7 +69,7 @@ import {
 } from './task-plugins-types'
 import { TaskPluginEditorDialog } from './task-plugin-editor'
 
-export type TaskPluginSortKey = 'default' | 'installed-first' | 'downloads' | 'stars' | 'name'
+export type TaskPluginSortKey = 'updated' | 'default' | 'installed-first' | 'downloads' | 'stars' | 'name'
 
 export type TaskPluginNotesPayload = {
   name: string
@@ -253,32 +255,47 @@ export function TaskPluginsSection({
   const inspectingStore = inspecting ? storeById.get(inspecting.id) : undefined
   const totalCount = visibleInstalled.length + visibleStore.length
   const taskRows = [
-    ...visibleInstalled.map(plugin => ({
-      kind: 'installed' as const,
-      plugin,
-      downloads: storeDownloadsById.get(plugin.id) ?? 0,
-      stars: storeById.get(plugin.id)?.stars ?? 0,
-      official: getInstalledSource(plugin).bucket === 'official',
-      name: plugin.name,
-    })),
+    ...visibleInstalled.map(plugin => {
+      const publishedAt = storeById.get(plugin.id)?.publishedAt ?? null
+      return {
+        kind: 'installed' as const,
+        plugin,
+        downloads: storeDownloadsById.get(plugin.id) ?? 0,
+        stars: storeById.get(plugin.id)?.stars ?? 0,
+        publishedAt,
+        publishedAtMs: parsePluginPublishedAtMs(publishedAt),
+        official: getInstalledSource(plugin).bucket === 'official',
+        name: plugin.name,
+      }
+    }),
     ...visibleStore.map(item => ({
       kind: 'store' as const,
       item,
       downloads: item.downloads ?? 0,
       stars: item.stars ?? 0,
+      publishedAt: item.publishedAt ?? null,
+      publishedAtMs: parsePluginPublishedAtMs(item.publishedAt),
       official: !item.sourceKind || item.sourceKind === 'official',
       name: item.name,
     })),
   ].sort((a, b) => {
-    if (sortBy === 'downloads') return (b.downloads - a.downloads) || a.name.localeCompare(b.name)
-    if (sortBy === 'stars') return (b.stars - a.stars) || (b.downloads - a.downloads) || a.name.localeCompare(b.name)
+    const compareName = (left: string, right: string) => left.localeCompare(right, 'zh-CN')
+    if (sortBy === 'updated') {
+      return (b.publishedAtMs - a.publishedAtMs)
+        || (b.downloads - a.downloads)
+        || (b.stars - a.stars)
+        || (Number(b.kind === 'installed') - Number(a.kind === 'installed'))
+        || compareName(a.name, b.name)
+    }
+    if (sortBy === 'downloads') return (b.downloads - a.downloads) || compareName(a.name, b.name)
+    if (sortBy === 'stars') return (b.stars - a.stars) || (b.downloads - a.downloads) || compareName(a.name, b.name)
     if (sortBy === 'installed-first') {
       if (a.kind !== b.kind) return a.kind === 'installed' ? -1 : 1
-      return (b.downloads - a.downloads) || a.name.localeCompare(b.name)
+      return (b.downloads - a.downloads) || compareName(a.name, b.name)
     }
-    if (sortBy === 'name') return a.name.localeCompare(b.name)
+    if (sortBy === 'name') return compareName(a.name, b.name)
     if (a.official !== b.official) return a.official ? -1 : 1
-    return (b.downloads - a.downloads) || a.name.localeCompare(b.name)
+    return (b.downloads - a.downloads) || compareName(a.name, b.name)
   })
   const stream = usePluginStream(totalCount, JSON.stringify([effectiveStatus, activeSourceFilter, q, sortBy]))
   const visibleRows = stream.slice(taskRows)
@@ -503,7 +520,13 @@ export function TaskPluginsSection({
                     sourceVariant={sourceVariant}
                     highlightedSource={sourceMeta.bucket === 'official'}
                     status={plugin.enabled ? 'running' : 'disabled'}
+                    metadata={sourceMeta.bucket !== 'official' ? (() => {
+                      const repo = (plugin.sourceInfo?.kind === 'community_wasm' || plugin.sourceInfo?.kind === 'github_repo') ? plugin.sourceInfo.repository : storeInfo?.repository
+                      return repo ? <ScriptRepository item={{ repository: repo, stars: storeInfo?.stars }} onOpenExternal={onOpenExternal} t={t} /> : undefined
+                    })() : undefined}
                     footerMeta={usedJobs > 0 ? t('{count} 个任务', { count: usedJobs }) : undefined}
+                    publishedAt={row.publishedAt}
+                    emphasizeUpdated={sortBy === 'updated'}
                     downloads={row.downloads}
                     badges={update ? (
                       <Badge variant='warning' shape='tag' className='font-normal'>{t('可更新')}</Badge>
@@ -557,13 +580,13 @@ export function TaskPluginsSection({
                   sourceVariant={sourceVariant}
                   highlightedSource={sourceMeta.bucket === 'official'}
                   status='missing'
+                  publishedAt={row.publishedAt}
+                  emphasizeUpdated={sortBy === 'updated'}
                   downloads={item.downloads}
+                  metadata={sourceMeta.bucket !== 'official' && item.repository ? <ScriptRepository item={{ repository: item.repository, stars: item.stars }} onOpenExternal={onOpenExternal} t={t} /> : undefined}
                   badges={
                     <>
                       {item.prerelease ? <Badge variant='warning' shape='tag' className='font-normal'>{t('beta 版')}</Badge> : null}
-                      {item.stars && item.stars > 0 ? (
-                        <Badge variant='outline' shape='tag' className='font-normal tabular-nums'>★ {item.stars}</Badge>
-                      ) : null}
                       {!item.asset ? <Badge variant='outline' shape='tag'>{t('暂未发布')}</Badge> : null}
                     </>
                   }

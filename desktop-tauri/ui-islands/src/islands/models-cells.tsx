@@ -8,16 +8,19 @@ import type { ManageModel } from './models-custom-source'
 import { bindingReasoningLevel, modelReasoning } from './models-reasoning'
 import { testBlockReason, type ModelTestTarget } from './model-test-dialog'
 import { fingerprintVerdictMeta, useLastFingerprint } from './model-fingerprint-store'
+import { useLastConnectivityTest } from './model-test-store'
+import { isNonChatModel } from './models-batch-test-dialog'
 import {
   BOOLEAN_KEYS, CAPABILITY_LABELS, capabilitiesOf, capabilityState, capabilityTip, capSourceOf,
   exactTokens, formatTokens, hasReasoningLevelsOverride, normalizeOverrides, reasoningLevelsMetaOf,
   type CapabilityKey,
 } from './model-capability'
 import {
-  formatUnitPrice, isExplicitFreePrice, pricingSourceLabel, usePricingDisplay,
+  costModeOf, creditSourceLabel, effectiveCreditRateOf, formatUnitPrice, isExplicitFreePrice,
+  pricingSourceLabel, type PricingDisplay, usePricingDisplay,
 } from './model-pricing'
 import {
-  bindingKeyOf, bindingsOf, enabledBindingConflicts, esc, formatTime, getSnapshot, levelOf, models,
+  bindingKeyOf, bindingsOf, enabledBindingConflicts, esc, formatTime, getSnapshot, levelOf, modelLookup,
   rowKeyOf, runRowAction, same, shared, subscribe, visibilityOf,
   writeBinding, writeRemoveMapping, type Align, type ColumnView, type Binding,
 } from './models-panel-state'
@@ -25,16 +28,7 @@ import type { ModelDrawerTab } from './models/models-drawer'
 
 const cellClass = (base: string, align?: Align): string => (align ? `${base} ta-${align}` : base)
 
-function formatCredits(credits: unknown): string {
-  const match = /x\s*([\d.]+)/i.exec(String(credits || ''))
-  if (match) return match[1] === '0' ? t('限免') : `${match[1]}×`
-  return String(credits || '')
-}
 
-function isFreeCredits(credits: unknown): boolean {
-  const match = /x\s*([\d.]+)/i.exec(String(credits || ''))
-  return Boolean(match && Number(match[1]) === 0)
-}
 
 const CAP_ICON: Partial<Record<CapabilityKey, React.ReactNode>> = {
   supportsToolCall: (
@@ -76,25 +70,29 @@ function SlidersIcon() {
   )
 }
 
-export function ModelCell({ columns, model, selection, togglePick, setTestTarget, onOpenDrawer }: {
+export const ModelCell = React.memo(function ModelCell({ columns, model, selection, togglePick, setTestTarget, onOpenDrawer, pricingDisplay: pricingProp, pending: pendingProp }: {
   columns: ColumnView[]
   model: ManageModel
   selection: ReadonlySet<string>
   togglePick: (key: string, next: boolean) => void
   setTestTarget: (target: ModelTestTarget) => void
   onOpenDrawer: (model: ManageModel, tab: ModelDrawerTab) => void
+  pricingDisplay?: PricingDisplay
+  pending?: ReadonlySet<string>
 }) {
-  const pricingDisplay = usePricingDisplay()
-  const state = React.useSyncExternalStore(subscribe, getSnapshot)
+  const fallbackPricing = usePricingDisplay()
+  const pricingDisplay = pricingProp ?? fallbackPricing
+  const pending = pendingProp ?? getSnapshot().pending
+  const busyRow = pending.has(rowKeyOf(model))
   const lastFingerprint = useLastFingerprint(model.provider || '', model.id)
-  const busyRow = state.pending.has(rowKeyOf(model))
+  const lastConnectivity = useLastConnectivityTest(model.provider || '', model.id)
   const showRateCol = columns.some(col => col.key === 'rate')
   const showVisibilityCol = columns.some(col => col.key === 'visibility')
   const showSourceCol = columns.some(col => col.key === 'source')
 
   function levelBadge(alias: string, target: string, providerId: string, busy: boolean) {
     const level = levelOf(alias, target, providerId)
-    const targetRow = models().find(item => same(item.provider, providerId) && same(item.id, target))
+    const targetRow = modelLookup(providerId, target)
     const info = modelReasoning(targetRow)
     const effective = info.bindingSupported === true ? bindingReasoningLevel(level, targetRow) : ''
     const title = info.bindingSupported === false
@@ -143,7 +141,7 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
       const alias = binding.alias
       const on = binding.enabled !== false
       const conflicts = on ? [] : enabledBindingConflicts(providerId, alias, row.id, true)
-      const busy = state.pending.has(bindingKeyOf(alias, row.id, providerId))
+      const busy = pending.has(bindingKeyOf(alias, row.id, providerId))
       return (
         <span className={cn('alias', !on && 'map-off')} key={`${alias}\u0001${binding.isDefault ? 'd' : 'm'}`}>
           <Switch size='sm' checked={on} disabled={busy}
@@ -382,26 +380,31 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
                   {t('内置')}
                 </Badge>
               ) : null}
-              {lastFingerprint ? (() => {
-                const fpMeta = fingerprintVerdictMeta(lastFingerprint.verdict)
-                const label = lastFingerprint.verdict === 'mismatch' && lastFingerprint.topModel
-                  ? `${fpMeta.label} → ${lastFingerprint.topModel}`
-                  : lastFingerprint.verdict === 'blind' && lastFingerprint.topModel
-                    ? `${t('指纹')} ${lastFingerprint.topModel}`
-                    : fpMeta.label
+
+              {lastConnectivity ? (() => {
+                const isRunning = lastConnectivity.status === 'running' || lastConnectivity.status === 'queued'
+                const isOk = lastConnectivity.status === 'ok'
+                const ms = lastConnectivity.ttftMs ?? lastConnectivity.totalMs
+                const text = isRunning
+                  ? t('测试中')
+                  : isOk
+                    ? (typeof ms === 'number' && ms > 0 ? `✓ ${Math.round(ms)}ms` : `✓ ${t('可用')}`)
+                    : (lastConnectivity.httpStatus ? `${t('失败')} ${lastConnectivity.httpStatus}` : t('失败'))
                 return (
                   <button
                     type='button'
-                    className='inline-flex cursor-pointer border-0 bg-transparent p-0'
-                    title={t('上次指纹检测（{at}）：{summary}', { at: lastFingerprint.at, summary: lastFingerprint.summary })}
+                    className={cn(
+                      'mm-test-pill',
+                      isRunning ? 'is-running' : isOk ? 'is-ok' : 'is-fail',
+                    )}
+                    title={t('上次连通性测试（{at}）：{summary}', { at: lastConnectivity.at, summary: lastConnectivity.summary })}
                     onClick={e => {
                       e.stopPropagation()
-                      setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'fingerprint' })
+                      setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'connectivity' })
                     }}
                   >
-                    <Badge variant={fpMeta.variant} shape='tag' className='mm-inline-badge'>
-                      {label}
-                    </Badge>
+                    <i className='mm-test-dot' aria-hidden='true' />
+                    <span>{text}</span>
                   </button>
                 )
               })() : null}
@@ -423,23 +426,111 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
                     {explicitProtocol ? ` · ${t('独立')}` : (inferredProtocol && inferredProtocol !== defaultProtocol ? ` · ${t('自动')}` : '')}
                   </button>
                 ) : null}
-              </div>
+            </div>
             ) : null}
           </TableCell>
         )
       }
-      case 'rate':
+      case 'fingerprint': {
+        if (isNonChatModel(row)) {
+          return (
+            <TableCell className={cellClass('cell-fingerprint', column.align)}>
+              <span className='mm-fp-na' title={t('非对话模型暂不支持行为指纹检测')}>—</span>
+            </TableCell>
+          )
+        }
+        if (lastFingerprint) {
+          const fpMeta = fingerprintVerdictMeta(lastFingerprint.verdict)
+          const probText = typeof lastFingerprint.probability === 'number'
+            ? `${Math.round(lastFingerprint.probability * 100)}%`
+            : ''
+          const subText = lastFingerprint.topModel || lastFingerprint.summary || ''
+          return (
+            <TableCell className={cellClass('cell-fingerprint', column.align)}>
+              <Button
+                variant='ghost'
+                size='default'
+                type='button'
+                className='caps-open fp-open'
+                title={t('上次指纹检测（{at}）：{summary}', { at: lastFingerprint.at, summary: lastFingerprint.summary || fpMeta.label })}
+                onClick={e => {
+                  e.stopPropagation()
+                  setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'fingerprint' })
+                }}
+              >
+                <span className='mm-fp-top'>
+                  <Badge variant={fpMeta.variant} shape='tag'>{fpMeta.label}</Badge>
+                  {probText ? <span className='mm-fp-prob'>{probText}</span> : null}
+                </span>
+                {subText ? <span className='mm-fp-sub'>{subText}</span> : null}
+              </Button>
+            </TableCell>
+          )
+        }
         return (
-          <TableCell className={cellClass('cell-rate', column.align)}>
-            <span className='rate'>{row.credits ? formatCredits(row.credits) : '—'}</span>
+          <TableCell className={cellClass('cell-fingerprint', column.align)}>
+            <Button
+              variant='ghost'
+              size='default'
+              type='button'
+              className='caps-open fp-open is-empty'
+              title={t('尚未进行行为指纹探测，点击发起探测')}
+              onClick={e => {
+                e.stopPropagation()
+                setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'fingerprint' })
+              }}
+            >
+              <span className='mm-fp-empty-badge'>{t('未探测')}</span>
+            </Button>
           </TableCell>
         )
+      }
+      case 'rate': {
+        const creditInfo = effectiveCreditRateOf(row.pricing, row.credits)
+        return (
+          <TableCell className={cellClass('cell-rate', column.align)}>
+            <span className='rate'>{creditInfo.text || '—'}</span>
+          </TableCell>
+        )
+      }
       case 'pricing': {
         const info = row.pricing
+        const costMode = costModeOf(info)
+        const creditInfo = effectiveCreditRateOf(info, row.credits)
         const eff = info?.effective
         const srcCurrency = eff?.currency || info?.currency || 'usd'
         const priced = Boolean(info?.priced && eff)
         const titleLines: string[] = []
+        if (costMode === 'credit') {
+          titleLines.push(`${t('成本模式')}：${t('按积分')}`)
+          if (creditInfo.text) {
+            titleLines.push(`${t('积分倍率')}：${creditInfo.text}（${creditSourceLabel(creditInfo.source)}）`)
+          } else {
+            titleLines.push(t('点击配置积分倍率'))
+          }
+          return (
+            <TableCell className={cellClass('cell-pricing', column.align)}>
+              <Button size='default' variant='ghost' type='button' className='caps-open pricing-open'
+                title={titleLines.join('\n')}
+                onClick={event => { event.stopPropagation(); onOpenDrawer(row, 'pricing') }}>
+                <span className='mm-cost-top'>
+                  {creditInfo.text ? (
+                    <span className={cn('mm-rate-pill', creditInfo.isFree && 'is-free')}>
+                      {creditInfo.text}
+                    </span>
+                  ) : (
+                    <span className='max-w-full truncate text-[11px] text-[var(--text-3)] underline decoration-dashed underline-offset-2'>
+                      {t('未设积分')}
+                    </span>
+                  )}
+                </span>
+                <span className='max-w-full truncate text-[10.5px] text-[var(--text-3)]'>
+                  {creditInfo.text ? creditSourceLabel(creditInfo.source) : t('点击设置')}
+                </span>
+              </Button>
+            </TableCell>
+          )
+        }
         if (priced && eff) {
           titleLines.push(`${t('来源')}：${pricingSourceLabel(info?.source ?? null)}${info?.sameAs ? ` (${info.sameAs})` : ''}`)
           titleLines.push(`${t('输入')}：${formatUnitPrice(eff.input, pricingDisplay.currency, pricingDisplay.exchangeRate, srcCurrency)} / M`)
@@ -453,7 +544,9 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
         } else {
           titleLines.push(t('点击配置模型计价或参考模型'))
         }
-        if (row.credits) titleLines.push(`${t('积分倍率')}：${formatCredits(row.credits)}`)
+        if (costMode === 'auto' && creditInfo.text) {
+          titleLines.push(`${t('积分倍率')}：${creditInfo.text}（${creditSourceLabel(creditInfo.source)}）`)
+        }
         return (
           <TableCell className={cellClass('cell-pricing', column.align)}>
             <Button size='default' variant='ghost' type='button' className='caps-open pricing-open'
@@ -471,9 +564,9 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
                     {t('未定价')}
                   </span>
                 )}
-                {!showRateCol && row.credits ? (
-                  <span className={cn('mm-rate-pill', isFreeCredits(row.credits) && 'is-free')}>
-                    {formatCredits(row.credits)}
+                {costMode === 'auto' && !showRateCol && creditInfo.text ? (
+                  <span className={cn('mm-rate-pill', creditInfo.isFree && 'is-free')}>
+                    {creditInfo.text}
                   </span>
                 ) : null}
               </span>
@@ -496,16 +589,23 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
         return <TableCell className={cellClass('cell-alias', column.align)}>{aliasCell(row)}</TableCell>
       case 'act': {
         const blocked = testBlockReason(row.provider || '', row)
+        const nonChat = isNonChatModel(row)
+        const fpBlocked = blocked || (nonChat ? t('非对话模型暂不支持指纹检测') : '')
         return (
           <TableCell className={cellClass('cell-act r', column.align)} onClick={e => e.stopPropagation()}>
             <div className='row-actions'>
               <Button variant='ghost' size='sm' disabled={Boolean(blocked)}
                 title={blocked || t('以这个上游模型发一次最小请求，走真实转发链路')}
-                onClick={() => setTestTarget({ provider: row.provider || '', id: row.id })}>
+                onClick={() => setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'connectivity' })}>
                 {t('测试')}
               </Button>
+              <Button variant='ghost' size='sm' disabled={Boolean(fpBlocked)}
+                title={fpBlocked || t('发送跨语言随机整数探针，检测模型指纹一致性')}
+                onClick={() => setTestTarget({ provider: row.provider || '', id: row.id, initialMode: 'fingerprint' })}>
+                {t('指纹')}
+              </Button>
               <Button variant='ghost' size='icon-sm' disabled={busyRow}
-                aria-label={t('打开配置抽屉')}
+                aria-label={t('设置')}
                 title={t('配置映射、能力与计价')}
                 onClick={() => onOpenDrawer(row, 'mapping')}>
                 <SlidersIcon />
@@ -520,4 +620,4 @@ export function ModelCell({ columns, model, selection, togglePick, setTestTarget
   }
 
   return <>{columns.map(column => <React.Fragment key={column.key}>{cellFor(column, model)}</React.Fragment>)}</>
-}
+})

@@ -41,12 +41,16 @@ use crate::server::core::billing::BillingService;
 use crate::server::core::billing::WorkbuddyActivity;
 use crate::server::logging;
 
+mod batch;
 mod campaign;
 mod summary;
 mod workbuddy;
+pub use batch::{BatchControl, CancelFlag, MANUAL_BATCH_BUDGET, Progress, StopReason};
+pub(crate) use batch::{step_through, with_stop_fields};
 pub use campaign::resolve_schedule_targets;
 pub(crate) use campaign::run_schedule_targets;
 pub(crate) use summary::failure_of;
+pub(crate) use workbuddy::spawn_streak_bonus;
 
 /// 签到路径上的错误。对应 Node 版抛出的 AccountStoreError：
 /// 404「账号不存在」与 400「国际版账号暂不支持签到」。
@@ -323,6 +327,11 @@ pub async fn checkin_for(
                 return row;
             }
         }
+        // 分档每日活跃插件（按现有协议申报 daily + keepalive/claim/full，无普通 checkin.claim）：
+        // 经主程序授权模型保活链执行，不再按具体 provider id 硬编码。
+        if crate::server::core::plugin_host::supports_daily_activity(provider_id) {
+            return run_daily_activity_checkin(billing, provider_id, id, name, &display).await;
+        }
     }
     match provider_id {
         // 小浣熊的桌面登录积分链路已随实现搬到插件（`checkin` 能力位），走上面
@@ -333,52 +342,7 @@ pub async fn checkin_for(
         // （`plugin_checkin_capability`）。
         // Trae 的每日签到已随实现搬到插件，走上面那条插件分支
         // （`plugin_checkin_capability`）。
-        "workbuddy-intl" => {
-            // WorkBuddy 国际版：没有国内版的普通签到接口，走「每日活跃」链路 ——
-            // 探测活动 → 条件领取 → 免费模型保活 + 网页会话（`billing::activity`
-            // 的 `workbuddy_daily_activity`，模型链配置见 `billing::keepalive`）。
-            // 落 `checkinAt` 的判据是 [`day_completed`]：领取成功 / 上报成功 /
-            // 网页会话建成任一即算「今日已完成」（活动模块下线时领取恒为
-            // 「活动未开启」，但日活实际完成、积分异步到账，见 day_completed
-            // 的说明）；读数细节在行的 `activity` 格。
-            let Some(entry) = store.get_session_by_id(&id) else {
-                return json!({
-                    "id": id,
-                    "name": name,
-                    "claim": Value::Null,
-                    "error": "没有可用凭证",
-                });
-            };
-            let activity = billing
-                .workbuddy_daily_activity(&entry.session, WorkbuddyActivity::Full)
-                .await;
-            let claim = activity
-                .get("claim")
-                .cloned()
-                .unwrap_or_else(|| json!({ "success": false, "code": -1, "msg": "活跃任务未返回领取结果" }));
-            let claim_success = claim.get("success").and_then(Value::as_bool).unwrap_or(false);
-            let message = claim.get("msg").and_then(Value::as_str).unwrap_or("");
-            let activity_node = activity.get("activity").cloned().unwrap_or(Value::Null);
-            let detail = crate::server::core::billing::keepalive::activity_failure_detail(&activity_node);
-            if claim_success {
-                match detail.as_deref() {
-                    Some(detail) => logging::log("[Accounts]", &format!("账号 {display}: 签到成功（保活未全过：{detail}）")),
-                    None => logging::log("[Accounts]", &format!("账号 {display}: 签到成功")),
-                }
-            } else {
-                match detail.as_deref() {
-                    Some(detail) if !message.contains(detail) => logging::log("[Accounts]", &format!("账号 {display}: WorkBuddy 国际版 {message}（{detail}）")),
-                    _ => logging::log("[Accounts]", &format!("账号 {display}: WorkBuddy 国际版 {message}")),
-                }
-            }
-            json!({
-                "id": id,
-                "name": name,
-                "claim": claim,
-                "activity": activity_node,
-                "error": Value::Null,
-            })
-        }
+        // WorkBuddy 国际版等分档每日活跃插件已按协议声明分流到上方 `supports_daily_activity` 分支。
         // CodeArts 的每日 ops 福利已随实现搬到插件（`welfare.claim`，能力位
         // `checkin`），走上面那条插件分支。
         // 智谱清言的签到（每日登录积分 + 活动领取 + 每日任务）已随实现搬到插件，
@@ -432,6 +396,46 @@ pub async fn checkin_for(
             })
         }
     }
+}
+
+/// 分档每日活跃插件的通用签到执行（探测活动 → 条件领取 → 授权模型保活 → 网页会话）。
+async fn run_daily_activity_checkin(
+    billing: &BillingService,
+    provider_id: &str,
+    id: String,
+    name: Value,
+    display: &str,
+) -> Value {
+    let activity = billing
+        .daily_activity_for(provider_id, &id, WorkbuddyActivity::Full)
+        .await;
+    let claim = activity
+        .get("claim")
+        .cloned()
+        .unwrap_or_else(|| json!({ "success": false, "code": -1, "msg": "活跃任务未返回领取结果" }));
+    let claim_success = claim.get("success").and_then(Value::as_bool).unwrap_or(false);
+    let message = claim.get("msg").and_then(Value::as_str).unwrap_or("");
+    let activity_node = activity.get("activity").cloned().unwrap_or(Value::Null);
+    let detail = crate::server::core::billing::keepalive::activity_failure_detail(&activity_node);
+    let label = crate::server::core::providers::label_of(provider_id);
+    if claim_success {
+        match detail.as_deref() {
+            Some(detail) => logging::log("[Accounts]", &format!("账号 {display}: 签到成功（保活未全过：{detail}）")),
+            None => logging::log("[Accounts]", &format!("账号 {display}: 签到成功")),
+        }
+    } else {
+        match detail.as_deref() {
+            Some(detail) if !message.contains(detail) => logging::log("[Accounts]", &format!("账号 {display}: {label} {message}（{detail}）")),
+            _ => logging::log("[Accounts]", &format!("账号 {display}: {label} {message}")),
+        }
+    }
+    json!({
+        "id": id,
+        "name": name,
+        "claim": claim,
+        "activity": activity_node,
+        "error": Value::Null,
+    })
 }
 
 /// CodeArts 的福利结论 → 签到结果行的 claim 形状。
@@ -606,9 +610,21 @@ pub async fn run_checkin(
     reason: &str,
     source: &str,
 ) -> Result<Value, CheckinError> {
-    run_checkin_selected(store, billing, providers, id, reason, source, None).await
+    run_checkin_selected(
+        store,
+        billing,
+        providers,
+        id,
+        reason,
+        source,
+        None,
+        BatchControl::default(),
+    )
+    .await
 }
 
+/// [`run_checkin`] 的完整形态：`selected` 把范围收到这批账号；`control` 决定这一轮
+/// 「什么时候不再开新账号」（时间预算 / 叫停）。定时签到那一侧给默认值：一路签到底。
 pub(crate) async fn run_checkin_selected(
     store: &AccountStore,
     billing: &BillingService,
@@ -617,6 +633,7 @@ pub(crate) async fn run_checkin_selected(
     reason: &str,
     source: &str,
     selected: Option<&[String]>,
+    control: BatchControl,
 ) -> Result<Value, CheckinError> {
     let (mut targets, mut skipped) = resolve_checkin_targets(store, providers, id)?;
     if let Some(selected) = selected {
@@ -624,47 +641,61 @@ pub(crate) async fn run_checkin_selected(
             .is_some_and(|id| selected.iter().any(|selected| selected == id)));
         skipped = selected.len().saturating_sub(targets.len());
     }
+    // 今天还没签的先签：这一轮可能被时间预算或叫停截断，再点一次要先轮到剩下的
+    batch::unfinished_first(&mut targets);
     // 「这次是用户在面板上点的吗」——只有 CodeArts 用得上（它的福利是写请求，
     // 有两道本地限流闸）。单账号 single 与批量 manual 都是点击触发；
     // schedule / startup 是无人值守，必须受闸。见 `checkin_for` 的说明。
     let manual = matches!(source, "single" | "manual");
-    let mut results = Vec::with_capacity(targets.len());
-    for account in &targets {
-        if !manual && crate::server::core::plugin_host::operations::active_for_provider(provider_of(account)) {
-            results.push(json!({ "id": account["id"], "name": account["name"], "claim": {
-                "success": false, "outcome": "inactive", "code": "plugin_installing",
-                "msg": "插件正在安装或更新，本次自动签到暂缓，等待重试", "retryAt": logging::now_ms() + 120_000,
-            }, "error": Value::Null, "deferred": true }));
-            continue;
-        }
-        let row = checkin_for(store, billing, account, manual).await;
-        // 落签到时间：手动单签与定时签到走的是**这一段**（两条链都调本函数），
-        // 所以账号页的「已签到」在两种路径下都会亮起来，不需要各自记一次。
-        // 写盘失败只记日志、不改签到结果 —— 上游那边积分已经领到了，
-        // 因为一次落盘失败就把成功的签到报成失败是本末倒置。
-        if let Some(account_id) = row.get("id").and_then(Value::as_str) {
-            // 判据是 [`day_completed`]（claim 说完成，或国际版活跃链路完成）——
-            // 与台账的 outcome 判定同源；判据只此一份，别在这里再写一份。
-            if day_completed(&row) && row.get("claim").and_then(|claim| claim.get("cached")).and_then(Value::as_bool) != Some(true)
-                && !store.mark_checkin(account_id, logging::now_ms()) {
-                logging::verbose(
-                    "[Accounts]",
-                    &format!("账号 {account_id} 的签到时间未能落盘（账号可能已被删除）"),
-                );
+    // 「签一个账号」= 执行 + 落签到时间 + 落签到记录台账。两个账号之间由
+    // [`step_through`] 看一眼 `control`：到时间预算或被叫停就不再开新账号，
+    // 没轮到的原样交回（`stopped` / `remaining` 进应答与签到历史）。
+    let run = step_through(targets, &control, move |account| {
+        let (store, billing) = (store.clone(), billing.clone());
+        async move {
+            if !manual
+                && crate::server::core::plugin_host::operations::active_for_provider(provider_of(&account))
+            {
+                return json!({ "id": account["id"], "name": account["name"], "claim": {
+                    "success": false, "outcome": "inactive", "code": "plugin_installing",
+                    "msg": "插件正在安装或更新，本次自动签到暂缓，等待重试", "retryAt": logging::now_ms() + 120_000,
+                }, "error": Value::Null, "deferred": true });
             }
+            let row = checkin_for(&store, &billing, &account, manual).await;
+            // 落签到时间：手动单签与定时签到走的是**这一段**（两条链都调本函数），
+            // 所以账号页的「已签到」在两种路径下都会亮起来，不需要各自记一次。
+            // 写盘失败只记日志、不改签到结果 —— 上游那边积分已经领到了，
+            // 因为一次落盘失败就把成功的签到报成失败是本末倒置。
+            if let Some(account_id) = row.get("id").and_then(Value::as_str) {
+                // 判据是 [`day_completed`]（claim 说完成，或国际版活跃链路完成）——
+                // 与台账的 outcome 判定同源；判据只此一份，别在这里再写一份。
+                if day_completed(&row)
+                    && row.get("claim").and_then(|claim| claim.get("cached")).and_then(Value::as_bool) != Some(true)
+                    && !store.mark_checkin(account_id, logging::now_ms())
+                {
+                    logging::verbose(
+                        "[Accounts]",
+                        &format!("账号 {account_id} 的签到时间未能落盘（账号可能已被删除）"),
+                    );
+                }
+            }
+            // 签到记录台账（schema v11）：每个账号行落一条明细（成败 / 错误原文 /
+            // 收益文案都在结果行里）。写盘失败只记日志：台账缺一条不该让这次
+            // 签到的响应报错 —— 与上面 mark_checkin 的取舍同构。provider 由账号
+            // 记录带上（结果行里没有这个字段，记录页的提供商筛选列要用）。
+            crate::server::core::checkin_records::record_row(
+                &row,
+                account.get("provider").and_then(Value::as_str).unwrap_or(""),
+                source,
+                reason,
+            );
+            row
         }
-        // 签到记录台账（schema v11）：每个账号行落一条明细（成败 / 错误原文 /
-        // 收益文案都在结果行里）。写盘失败只记日志：台账缺一条不该让这次
-        // 签到的响应报错 —— 与上面 mark_checkin 的取舍同构。provider 由账号
-        // 记录带上（结果行里没有这个字段，记录页的提供商筛选列要用）。
-        crate::server::core::checkin_records::record_row(
-            &row,
-            account.get("provider").and_then(Value::as_str).unwrap_or(""),
-            source,
-            reason,
-        );
-        results.push(row);
-    }
+    })
+    .await;
+    let stop_fields = run.stop_fields();
+    let executed_targets = run.executed();
+    let results = run.rows;
     // 「真实领取」与「今日已领取」都表示本日成功领到分，计入 succeeded；
     // 活跃链路（保活对话 / 活跃上报 / 网页会话）单独统计在 `active` ——
     // 它不产生「领取」，不并入 succeeded，免得把两类事混成一个数。
@@ -694,7 +725,8 @@ pub(crate) async fn run_checkin_selected(
         .count();
     let failures: Vec<String> = results.iter().filter_map(failure_of).collect();
     if !manual {
-        let detailed_failures: Vec<String> = targets
+        let detailed_failures: Vec<String> = run
+            .done
             .iter()
             .zip(results.iter())
             .filter_map(|(account, item)| {
@@ -724,17 +756,30 @@ pub(crate) async fn run_checkin_selected(
             results.len()
         ),
     );
+    if let Some(reason) = run.stopped {
+        let why = match reason {
+            StopReason::Deadline => "时间预算用完",
+            StopReason::Cancelled => "被叫停",
+        };
+        logging::log(
+            "[Accounts]",
+            &format!("这一轮没有签完（{why}），还有 {} 个账号没轮到", run.remaining.len()),
+        );
+    }
     // 批量轮次进台账（签到中心时间线）。写盘失败只记日志：上游那边积分已经
     // 领到，台账缺一条不该让这次签到的响应报错。
     if id.is_none() {
         crate::server::core::checkin_history::record(
-            &json!({
-                "succeeded": succeeded,
-                "active": active,
-                "total": results.len(),
-                "skipped": skipped,
-                "results": results,
-            }),
+            &with_stop_fields(
+                json!({
+                    "succeeded": succeeded,
+                    "active": active,
+                    "total": results.len(),
+                    "skipped": skipped,
+                    "results": results,
+                }),
+                &stop_fields,
+            ),
             reason,
         );
     }
@@ -762,66 +807,18 @@ pub(crate) async fn run_checkin_selected(
     // 顺手替它兑换抽奖会让用户以为点错了按钮；批量（定时 / 手动全量）才是
     // 「维护一遍所有账号」的意图。
     if id.is_none() {
-        spawn_streak_bonus(store.clone(), targets.clone());
+        spawn_streak_bonus(store.clone(), executed_targets);
     }
-    Ok(json!({
-        "results": results,
-        "succeeded": succeeded,
-        "active": active,
-        "total": results.len(),
-        "skipped": skipped,
-        "failed": failures.iter().take(5).cloned().collect::<Vec<_>>(),
-        "failedCount": failures.len(),
-    }))
-}
-
-/// 连登管家：后台跑「补签 → 档位兑换 → 抽奖」，不阻塞签到响应。
-///
-/// 抽成独立函数的原因有三条：
-///   1. **不阻塞**：见 `run_checkin` 里那段「为什么是后台任务」；
-///   2. **隔离失败**：里面任何错误都只进日志，不会冒泡到签到结果；
-///   3. **串行闸**：同一时刻只允许一轮在跑（手动连点签到不会叠出两轮
-///      重复兑换 / 抽奖 —— 上游幂等，但重复打请求本身是浪费且招风控）。
-fn spawn_streak_bonus(store: AccountStore, targets: Vec<Value>) {
-    /// 进程内串行闸：`swap(true)` 抢到才跑，跑完复位。
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        logging::verbose("[Streak]", "上一轮连登管家仍在执行，本次跳过");
-        return;
-    }
-    crate::spawn_task(async move {
-        // 连登管家的执行体在插件里（`growth.streak.batch` 自己列本家账号、
-        // 自己门控、自己错峰）。网关只拿回 `{done, failed}` 两个计数记日志。
-        // 插件没装时安静跳过 —— 这是个附加动作，不该在日志里刷错误。
-        let Some(adapter) =
-            crate::server::core::providers::adapter::adapter_by_id("workbuddy")
-        else {
-            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-            return;
-        };
-        let summary = match adapter
-            .admin_action(&store, "", "growth.streak.batch", &Value::Null)
-            .await
-        {
-            Ok(summary) => summary,
-            Err(error) => {
-                logging::verbose("[Streak]", &format!("连登管家失败: {}", error.message));
-                RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-                return;
-            }
-        };
-        let _ = &targets;
-        let done = summary.get("done").and_then(Value::as_u64).unwrap_or(0);
-        let failed = summary.get("failed").and_then(Value::as_u64).unwrap_or(0);
-        if done > 0 || failed > 0 {
-            logging::log(
-                "[Streak]",
-                &format!(
-                    "连登管家完成：{done} 项动作{}",
-                    if failed > 0 { format!("，{failed} 项失败") } else { String::new() }
-                ),
-            );
-        }
-        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-    });
+    Ok(with_stop_fields(
+        json!({
+            "results": results,
+            "succeeded": succeeded,
+            "active": active,
+            "total": results.len(),
+            "skipped": skipped,
+            "failed": failures.iter().take(5).cloned().collect::<Vec<_>>(),
+            "failedCount": failures.len(),
+        }),
+        &stop_fields,
+    ))
 }

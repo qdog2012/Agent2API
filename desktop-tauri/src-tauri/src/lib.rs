@@ -28,6 +28,7 @@ mod bridge;
 mod client_update;
 mod commands;
 mod crash_marker;
+mod deep_link;
 mod desktop_client;
 mod deepseek_login;
 mod doubaowork_login;
@@ -51,6 +52,7 @@ mod state;
 mod tray;
 mod update;
 mod webview_recovery;
+mod window_state;
 
 // 网关本体与端口冲突分类已拆到独立 crate（`server/`，桌面与 headless 二进制
 // 共用）。在这里以原名引入：crate 内所有 `crate::server::…` /
@@ -61,6 +63,7 @@ use agent2api_server::server;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
+use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use server::config_migration::MigrationOutcome;
@@ -69,8 +72,8 @@ use state::AppState;
 /** 主窗口默认尺寸与最小尺寸（与原 Electron 端保持一致） */
 const WIN_WIDTH: f64 = 1060.0;
 const WIN_HEIGHT: f64 = 800.0;
-const WIN_MIN_WIDTH: f64 = 820.0;
-const WIN_MIN_HEIGHT: f64 = 600.0;
+pub(crate) const WIN_MIN_WIDTH: f64 = 820.0;
+pub(crate) const WIN_MIN_HEIGHT: f64 = 600.0;
 
 /// 主窗口标签：托盘唤起、关闭拦截、单实例激活都按它查找
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -229,6 +232,9 @@ pub(crate) fn show_and_focus_main_window(app: &AppHandle, window: &tauri::Webvie
 
     tray::sync_macos_dock_visibility(app, true);
     let _ = window.unminimize();
+    if app.state::<state::AppState>().window.take_pending_maximize() {
+        let _ = window.maximize();
+    }
     let _ = window.show();
     let _ = window.set_focus();
     sync_window_visibility(app, false);
@@ -356,21 +362,39 @@ fn create_main_window(app: &AppHandle, show_on_ready: bool) -> tauri::Result<tau
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App(remote::page().into()))
         .decorations(false);
 
+    let placement = window_state::plan_for_app(app);
     let preferred_theme = app.state::<state::AppState>().window.preferred_theme();
     let mut builder = builder
         .title(app_title())
-        .inner_size(WIN_WIDTH, WIN_HEIGHT)
         .min_inner_size(WIN_MIN_WIDTH, WIN_MIN_HEIGHT)
-        .center()
-        .maximized(true)
         .visible(false)
         .initialization_script(bridge::bridge_js(&app.package_info().version.to_string()));
+    builder = match placement {
+        window_state::WindowPlacementPlan::DefaultCentered { maximized } => builder
+            .inner_size(WIN_WIDTH, WIN_HEIGHT)
+            .center()
+            .maximized(maximized),
+        window_state::WindowPlacementPlan::FallbackCentered {
+            logical_width,
+            logical_height,
+            maximized,
+        } => builder
+            .inner_size(logical_width, logical_height)
+            .center()
+            .maximized(maximized),
+        window_state::WindowPlacementPlan::ExactPhysical {
+            logical_width,
+            logical_height,
+            ..
+        } => builder.inner_size(logical_width, logical_height),
+    };
     if let Some(theme) = preferred_theme {
         builder = builder
             .theme(Some(theme))
             .background_color(background_color_for_theme(theme));
     }
     let window = builder.build()?;
+    window_state::apply_after_build(app, &window, placement);
     if preferred_theme.is_none() {
         let resolved = window.theme().unwrap_or(tauri::Theme::Light);
         let _ = window.set_background_color(Some(background_color_for_theme(resolved)));
@@ -477,6 +501,7 @@ pub(crate) fn rebuild_main_window(
         let old_pid = app_handle.state::<AppState>().window.webview_browser_pid();
 
         if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+            window_state::capture_and_flush(&app_handle);
             let state = app_handle.state::<AppState>();
             let destroyed_notify = state.window.main_destroyed_notifier();
             let _ = state.window.take_reveal_pending();
@@ -644,12 +669,17 @@ pub fn run() {
                 graphics::confirm_compatibility_restart(app);
                 return;
             }
+            // 兜底消费命令行里的 agent2api:// 深链接（与 deep-link 插件同走去重队列，不会重复弹窗）
+            if deep_link::ingest_urls(app, &_args, true) {
+                return;
+            }
             // 第二个实例已被插件结束进程，这里只负责把已有窗口叫到前台
             tray::show_main_window(app);
         }));
     }
 
     builder
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             // 自启动登记带 --autostart，启动时据此判断要不要静默（不显示窗口）。
@@ -710,6 +740,7 @@ pub fn run() {
             commands::cloud_sync_import_key,
             commands::check_update,
             tray::take_update_check_request,
+            deep_link::take_deep_link_imports,
             commands::system_info,
             commands::download_update,
             commands::update_progress,
@@ -749,6 +780,9 @@ pub fn run() {
             commands::window_is_maximized,
             commands::window_is_hidden,
         ]))
+        .on_menu_event(|app, event| {
+            tray::handle_app_menu_event(app, &event);
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             server::core::update::set_desktop_shell(true);
@@ -876,6 +910,13 @@ pub fn run() {
                 }
             });
 
+            // macOS 上将默认应用菜单中的 Cmd+Q 接入协调退出，既优雅停机也避免残留运行标记（issue #893）。
+            if cfg!(target_os = "macos") {
+                if let Err(error) = tray::install_macos_app_menu(&handle) {
+                    eprintln!("[menu] 初始化 macOS 应用菜单失败: {error}");
+                }
+            }
+
             // 托盘先建好再建窗口：开机自启不显示窗口，托盘是唯一入口（macOS 关闭托盘图标时跳过）
             if !cfg!(target_os = "macos") || app_settings.show_tray_icon {
                 if let Err(error) = tray::create(&handle) {
@@ -904,10 +945,39 @@ pub fn run() {
             // 建窗参数（无装饰标题栏、WebView2 保活、桥注入等）只在
             // create_main_window 一处声明：轻量模式下托盘重建也走它，
             // 两边必须长得一模一样。
-            let autostarted = launched_by_autostart() && !switching_server;
+            // ── 外部网页深链接（agent2api://）接收与冷启动检测 ──────────
+            // 先挂运行期监听、再读冷启动初始 URL，确保在任何窗口创建之前就接住
+            // macOS Apple Event 与 Windows/Linux 命令行传入的导入链接。
+            // Windows 正式版由 NSIS 安装器写入 HKLM，macOS 由 Info.plist 声明；
+            // Linux 免安装（如 AppImage）在非开发态按需向当前用户目录补登记一次。
+            {
+                let dl_handle = handle.clone();
+                app.deep_link().on_open_url(move |event| {
+                    let urls: Vec<String> = event.urls().into_iter().map(|u| u.to_string()).collect();
+                    deep_link::ingest_urls(&dl_handle, &urls, true);
+                });
+                if let Ok(Some(initial_urls)) = app.deep_link().get_current() {
+                    let urls: Vec<String> = initial_urls.into_iter().map(|u| u.to_string()).collect();
+                    deep_link::ingest_urls(&handle, &urls, false);
+                }
+                let cli_urls = deep_link::collect_cli_deep_links();
+                if !cli_urls.is_empty() {
+                    deep_link::ingest_urls(&handle, &cli_urls, false);
+                }
+                #[cfg(all(target_os = "linux", not(debug_assertions)))]
+                {
+                    if let Err(error) = app.deep_link().register_all() {
+                        eprintln!("[DeepLink] Linux 运行期登记协议失败（若已通过 deb 安装可忽略）: {error}");
+                    }
+                }
+            }
+
+            let launched_by_deep_link = app.state::<AppState>().deep_links.has_pending();
+            let autostarted = launched_by_autostart() && !switching_server && !launched_by_deep_link;
             let launch_island_only = app_settings.float_island_enabled
                 && app_settings.float_island_launch_only
-                && !switching_server;
+                && !switching_server
+                && !launched_by_deep_link;
             let effective_lightweight = app_settings.lightweight_mode
                 && (!cfg!(target_os = "macos") || app_settings.show_tray_icon);
             let show_main_on_launch = !autostarted && !launch_island_only;
@@ -984,6 +1054,7 @@ pub fn run() {
                 if label != MAIN_WINDOW_LABEL {
                     return;
                 }
+                window_state::capture_and_flush(app);
                 let state = app.state::<AppState>();
                 if exit::allowed(&state) {
                     return;
@@ -1030,7 +1101,34 @@ pub fn run() {
             }
             tauri::RunEvent::WindowEvent {
                 label,
-                event: tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true),
+                event: tauri::WindowEvent::Moved(_),
+                ..
+            } => {
+                if label != MAIN_WINDOW_LABEL {
+                    return;
+                }
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                    window_state::record_from_window(app, &window);
+                }
+            }
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Resized(_),
+                ..
+            } => {
+                if label != MAIN_WINDOW_LABEL {
+                    return;
+                }
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                    let hidden = window.is_minimized().unwrap_or(false)
+                        || !window.is_visible().unwrap_or(true);
+                    sync_window_visibility(app, hidden);
+                    window_state::record_from_window(app, &window);
+                }
+            }
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Focused(true),
                 ..
             } => {
                 if label != MAIN_WINDOW_LABEL {
@@ -1054,6 +1152,7 @@ pub fn run() {
                 if label != MAIN_WINDOW_LABEL {
                     return;
                 }
+                window_state::capture_and_flush(app);
                 let state = app.state::<AppState>();
                 state.window.set_hidden(true);
                 state.window.notify_main_destroyed();

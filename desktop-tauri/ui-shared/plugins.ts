@@ -158,6 +158,10 @@ export type ThirdPartyPrepareResult = {
     permissionsExpanded: boolean
     repository?: string | null
     homepage?: string | null
+    releaseNotes?: string | null
+    releasePage?: string | null
+    publishedAt?: string | null
+    prerelease?: boolean
   }
 }
 
@@ -375,6 +379,7 @@ export type ScriptPluginsState = {
     githubCheckedAt: number
     marketError?: string | null
     githubError?: string | null
+    catalogWarning?: string | null
     marketRetryAt?: number
     githubRetryAt?: number
     githubMissing?: number

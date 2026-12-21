@@ -1,6 +1,8 @@
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
+import { confirmDialog } from '@ui'
 import type { PluginNotes } from './plugins-notes'
 import type { PluginSettingsPaneId } from './plugins-settings'
 import { api, bridge, errorMessage, pluginName, toast } from './plugins-shared'
@@ -110,7 +112,7 @@ function PluginsPage(): React.ReactElement {
   const [collectorSource, setCollectorSource] = React.useState<PluginSourceBucket>('all')
   const [search, setSearch] = React.useState('')
   const deferredSearch = React.useDeferredValue(search)
-  const [sortBy, setSortBy] = React.useState<PluginSortKey>('downloads')
+  const [sortBy, setSortBy] = React.useState<PluginSortKey>('updated')
   const [viewMode, setViewModeState] = React.useState<PluginViewMode>(readStoredViewMode)
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false)
   const [startupId, setStartupId] = React.useState<string | null>(null)
@@ -246,16 +248,17 @@ function PluginsPage(): React.ReactElement {
     try { await request } finally { if (storeLoadingPromise.current === request) storeLoadingPromise.current = null }
   }, [])
 
-  const load = React.useCallback(async (options?: { force?: boolean }): Promise<void> => {
+  const load = React.useCallback(async (options?: { force?: boolean; refresh?: boolean }): Promise<void> => {
     if (loading.current) {
-      if (!options?.force) return loading.current
+      if (!options?.force && !options?.refresh) return loading.current
       await loading.current.catch(() => undefined)
     }
     const request = (async () => {
       try {
+        const refreshParam = options?.refresh ? '&refresh=1' : ''
         const path = !options?.force && lastRevision.current
-          ? `/api/plugins?scope=installed&icons=url&rev=${encodeURIComponent(lastRevision.current)}`
-          : '/api/plugins?scope=installed&icons=url'
+          ? `/api/plugins?scope=installed&icons=url${refreshParam}&rev=${encodeURIComponent(lastRevision.current)}`
+          : `/api/plugins?scope=installed&icons=url${refreshParam}`
         const response = await api<ConditionalPluginsResponse>('GET', path)
         if (!mounted.current) return
         if ('unchanged' in response && response.unchanged === true) {
@@ -318,7 +321,7 @@ function PluginsPage(): React.ReactElement {
 
   const pageLoad = React.useCallback(async () => {
     await Promise.all([
-      load(),
+      load({ refresh: true }),
       storeLoadedRef.current || railRef.current === 'providers' ? loadStore() : Promise.resolve(),
       taskData.load(),
       collectorData.load(),
@@ -328,9 +331,19 @@ function PluginsPage(): React.ReactElement {
 
   React.useEffect(() => {
     mounted.current = true
-    void load()
+    void load({ refresh: true })
     return () => { mounted.current = false }
   }, [load])
+
+  const installedMarketCheckedAt = installedPayload?.scripts?.catalog?.marketCheckedAt ?? 0
+  const lastSyncedMarketAtRef = React.useRef<number>(installedMarketCheckedAt)
+  React.useEffect(() => {
+    if (installedMarketCheckedAt <= 0 || installedMarketCheckedAt === lastSyncedMarketAtRef.current) return
+    lastSyncedMarketAtRef.current = installedMarketCheckedAt
+    if (storeLoadedRef.current || railRef.current === 'providers') {
+      void loadStore()
+    }
+  }, [installedMarketCheckedAt, loadStore])
 
   React.useEffect(() => {
     if (gatewayBaseRef.current === gatewayBase) return
@@ -345,13 +358,12 @@ function PluginsPage(): React.ReactElement {
   }, [gatewayBase, load])
 
   React.useEffect(() => {
-    const needsStore = rail === 'providers'
-      || missingOpen
-      || Boolean(installedPayload?.hiddenAccounts?.providers?.length)
+    // 仅在切换到插件商店或打开缺失插件弹窗时按需拉取完整商店目录，避免「已安装」首屏多下载 ~159 KB。
+    const needsStore = rail === 'providers' || missingOpen
     if (needsStore && !storeLoaded) {
       void loadStore()
     }
-  }, [rail, missingOpen, installedPayload?.hiddenAccounts?.providers?.length, storeLoaded, loadStore])
+  }, [rail, missingOpen, storeLoaded, loadStore])
 
   React.useEffect(() => {
     currentLoad = pageLoad
@@ -913,6 +925,32 @@ function PluginsPage(): React.ReactElement {
   }, [])
   const handleUpdateAll = React.useCallback(() => confirmBatch('update', pendingUpdatesRef.current), [confirmBatch])
   const handleOpenMissing = React.useCallback(() => setMissingOpen(true), [])
+  const handleRemoveMissingAccounts = React.useCallback(() => {
+    void (async () => {
+      if (!missingAccounts) return
+      const confirmed = await confirmDialog(
+        t('将永久移除缺失插件对应的 {accounts} 个不可用账号，不会安装缺失插件。移除后无法恢复，如需继续使用请重新添加账号。', { accounts: missingAccounts }),
+        { title: t('移除不可用账号'), confirmText: t('移除账号'), destructive: true },
+      )
+      if (!confirmed) return
+      await run('remove-missing-accounts', async () => {
+        const result = await api<{ removed?: unknown[]; failed?: Array<{ error?: string }> }>('POST', '/api/accounts/missing-plugin/remove', {})
+        const removed = Array.isArray(result?.removed) ? result.removed.length : 0
+        const failed = Array.isArray(result?.failed) ? result.failed.length : 0
+        await Promise.all([
+          forceLoad(),
+          Promise.resolve(bridge().wbApp?.refresh?.()).catch(() => undefined),
+        ])
+        if (failed > 0 && removed === 0) {
+          toast(t('移除失败：{message}', { message: result?.failed?.[0]?.error || t('部分受保护账号无法移除') }), 'err')
+        } else if (failed > 0) {
+          toast(t('已移除 {removed} 个不可用账号，另有 {failed} 个账号未能移除', { removed, failed }), 'ok')
+        } else if (removed > 0) {
+          toast(t('已移除 {count} 个不可用账号', { count: removed }), 'ok')
+        }
+      })
+    })()
+  }, [missingAccounts, run, forceLoad])
   const handleRefreshStore = React.useCallback(() => { void refreshStore() }, [refreshStore])
   const handleCheck = React.useCallback(() => { void check() }, [check])
   const handleOpenSettings = React.useCallback(() => {
@@ -1108,6 +1146,8 @@ function PluginsPage(): React.ReactElement {
         onTaskCreate={handleTaskCreate}
         onOpenInstall={handleOpenInstall}
         onOpenMissing={handleOpenMissing}
+        onRemoveMissingAccounts={handleRemoveMissingAccounts}
+        removingMissingAccounts={busy === 'remove-missing-accounts'}
         onRefreshStore={handleRefreshStore}
         onForceLoad={forceLoad}
         onCheck={handleCheck}
@@ -1200,7 +1240,11 @@ function mount(): void {
   if (!section) return
   mounted = true
   section.replaceChildren()
-  createRoot(section).render(<PluginsPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='PluginsPage'>
+      <PluginsPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 mountOnPage('plugins', PAGE_SELECTOR, mount)

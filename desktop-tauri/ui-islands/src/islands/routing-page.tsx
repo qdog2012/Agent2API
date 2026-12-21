@@ -1,6 +1,7 @@
 import { target } from './desktop-connection'
 import * as React from 'react'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import { Badge, Button, Empty, SegmentedControl, Spinner, confirmDialog } from '@ui'
 import { t } from '../i18n'
@@ -232,9 +233,9 @@ export function RoutingPage() {
   }
   React.useEffect(() => {
     requestTrace = row => { if (row) setSelected({ ...row }); setErrorsOpen(false); setParallelOpen(false); setSpecialKey(null); setMode('replay') }
-    refreshWorkspace = replay.refresh
+    refreshWorkspace = () => { replay.refresh(); void groups.refresh() }
     return () => { requestTrace = undefined; refreshWorkspace = undefined }
-  }, [replay.refresh])
+  }, [replay.refresh, groups.refresh])
 
   const groupModels = React.useMemo(() => Object.values(groups.drafts).map(draft => draft.group.model), [groups.drafts])
   const reserved = [...(workspace?.models || []), ...(workspace?.configuredModels || []), ...Object.keys(editor.drafts),
@@ -271,7 +272,7 @@ export function RoutingPage() {
     parallel={parallelOpen} parallelDirty={parallelDirty} parallelSettings={parallelView?.settings || null}
     onParallel={() => { if (!busyRef.current && !groups.busy) openParallel() }}
     special={specialKey} onSpecial={openSpecial}
-    onAdd={() => setModal({ kind: 'create' })} />
+    onAdd={() => { replay.refresh(); void groups.refresh(); setModal({ kind: 'create' }) }} />
   const accountSettings = (id: string) => {
     if (busyRef.current) return
     setModal({ kind: 'account', id })
@@ -330,12 +331,11 @@ export function RoutingPage() {
                 globalPriority={workspace?.globalSettings?.routingPriority || workspace?.settings.routingPriority || 'sticky'}
                 onAccount={accountSettings} sorting={sorting} now={replay.now} onSort={groupSettings} lastUsed={modelLastUsed}
                 parallelSettings={parallelView?.settings || null} onOpenParallel={openParallel} onSaveParallel={saveQuickParallel}
-                refreshToken={replay.refreshToken} paused={pageEditor.busy} onWorkspace={replay.acceptWorkspace} /> :
+                refreshToken={replay.refreshToken} paused={pageEditor.busy || mode !== 'config' || errorsOpen || parallelOpen || Boolean(specialKey)} onWorkspace={replay.acceptWorkspace} /> :
                 <RoutingConfigPanel key={editor.scope} editor={pageEditor} scope={editor.scope} now={replay.now} accountControl={accountControl}
-                  refreshToken={replay.refreshToken} onWorkspace={replay.acceptWorkspace}
+                  refreshToken={replay.refreshToken} paused={mode !== 'config' || errorsOpen || parallelOpen || Boolean(specialKey)} onWorkspace={replay.acceptWorkspace}
                   onAccount={accountSettings} onSort={groupSettings}
-                  parallelSettings={parallelView?.settings || null} onOpenParallel={openParallel} onSaveParallel={saveQuickParallel}
-                  onProtection={() => openErrors('protection')} />}
+                  parallelSettings={parallelView?.settings || null} onOpenParallel={openParallel} onSaveParallel={saveQuickParallel} />}
         {/* 右栏：选中特殊路由时并排显示这条路由最近命中的请求（原型的「配置在左、记录在右」） */}
         {specialKey ? <RoutingSpecialHits kind={specialKey} refreshToken={refreshToken}
           onOpenReplay={() => setMode('replay')} /> : null}
@@ -370,8 +370,12 @@ export function RoutingPage() {
       accounts={workspace?.accounts} sorting={sorting}
       routeContext={groups.selected || editor.scope && editor.draft?.mode !== 'inherit'
         ? <p className='routing-config-note'>{t('这里调整的是提供商组的全局消耗规则；设为「跟随提供商组」的路由会同步生效，设为「本路由手动」的不受影响。')}</p> : undefined} /> : null}
-    {modal?.kind === 'account' ? <AccountSettingsDialog key={modal.id} id={modal.id} initialAccount={replay.workspace?.accounts.find(account => account.id === modal.id) || workspace?.accounts.find(account => account.id === modal.id)} onClose={close}
-      routeContext={<p className='routing-config-note'>{t('账号设置与所有路由共用，不改变当前路由的参与名单。')}</p>} /> : null}
+    {modal?.kind === 'account' ? (
+      <IslandErrorBoundary mode='dialog' scope='RoutingAccountDialog' title={t('账号设置')} onDismiss={close}>
+        <AccountSettingsDialog key={modal.id} id={modal.id} initialAccount={replay.workspace?.accounts.find(account => account.id === modal.id) || workspace?.accounts.find(account => account.id === modal.id)} onClose={close}
+          routeContext={<p className='routing-config-note'>{t('账号设置与所有路由共用，不改变当前路由的参与名单。')}</p>} />
+      </IslandErrorBoundary>
+    ) : null}
   </>
 }
 
@@ -380,7 +384,11 @@ function mount() {
   const section = document.querySelector<HTMLElement>(selector)
   if (!section || section.dataset.routingMounted === '1') return
   section.dataset.routingMounted = '1'
-  createRoot(section).render(<RoutingPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='RoutingPage'>
+      <RoutingPage />
+    </IslandErrorBoundary>,
+  )
 }
 declare global { interface Window { wbRoutingPanel?: { load(): Promise<void>; openReplay(row?: ReplayRow | null): Promise<void> } } }
 window.wbRoutingPanel = {

@@ -1,5 +1,7 @@
 import * as React from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import {
   Badge, Button, Checkbox, NavList, NavItem, SearchInput,
@@ -10,12 +12,12 @@ import { TableFooter, useClientPaging } from './table-shell'
 import { CapabilityDialog } from './model-capability-dialog'
 import { ModelPricingDialog, type ModelPricingContext } from './model-pricing-dialog'
 import { ProviderPricingDialog, type ProviderPricingContext } from './provider-pricing-dialog'
-import {
-  loadPricingSettings, updateCachedDisplay,
-  type ModelPricingSettings,
-} from './model-pricing'
+import { costModeOf, effectiveCreditRateOf, loadPricingSettings, updateCachedDisplay, usePricingDisplay,
+  type ModelPricingSettings, } from './model-pricing'
+import { loadPersistedFingerprints } from './model-fingerprint-store'
 import { ModelTestDialog, type ModelTestTarget } from './model-test-dialog'
 import { ModelBatchDialog } from './models-batch-dialog'
+import { ModelsBatchTestDialog, type BatchTestMode } from './models-batch-test-dialog'
 import { ModelCell } from './models-cells'
 import { MappingDialog, CustomModelDialog } from './models-dialogs'
 import { DanglingMappings } from './models-dangling'
@@ -51,14 +53,8 @@ function writeRailCollapsed(next: boolean): void {
   try { localStorage.setItem(RAIL_COLLAPSED_KEY, next ? '1' : '0') } catch { /* ignore */ }
 }
 
-function rateOf(credits: unknown): number | null {
-  const match = /x\s*([\d.]+)/i.exec(String(credits || ''))
-  if (!match) return null
-  const value = Number(match[1])
-  return Number.isFinite(value) ? value : null
-}
-
 function inputPriceUsdOf(model: ManageModel, fxRate: number): number | null {
+  if (costModeOf(model.pricing) === 'credit') return null
   const eff = model.pricing?.effective
   if (!model.pricing?.priced || !eff || typeof eff.input !== 'number' || !Number.isFinite(eff.input)) return null
   const cur = eff.currency || model.pricing?.currency || 'usd'
@@ -160,8 +156,12 @@ function ModelsPage() {
   const [pricingSettings, setPricingSettings] = React.useState<ModelPricingSettings | null>(null)
   const [drawer, setDrawer] = React.useState<ModelDrawerContext | null>(null)
   const [batchOpen, setBatchOpen] = React.useState(false)
+  const [batchTestMode, setBatchTestMode] = React.useState<BatchTestMode | null>(null)
   const [selection, setSelection] = React.useState<ReadonlySet<string>>(new Set())
   const [filterOpen, setFilterOpen] = React.useState(false)
+  const pricingDisplay = usePricingDisplay()
+  const tableWrapRef = React.useRef<HTMLDivElement>(null)
+  const deferredSearch = React.useDeferredValue(state.search)
   const customMissing = custom && !isAllCustomView() && directoryReady() && !customSource.record(provider)
 
   const toggleRail = () => {
@@ -202,6 +202,10 @@ function ModelsPage() {
     }
   }, [state.data?.pricingSettings, state.manageSettled])
 
+  React.useEffect(() => {
+    void loadPersistedFingerprints()
+  }, [])
+
   async function reloadPricingAndManage(): Promise<void> {
     const modelsPanel = (window as unknown as {
       wbModelsPanel?: {
@@ -211,6 +215,7 @@ function ModelsPage() {
     }).wbModelsPanel
     const [latest] = await Promise.all([
       loadPricingSettings().catch(() => null),
+      loadPersistedFingerprints(true).catch(() => undefined),
       modelsPanel?.refreshAll?.() ?? modelsPanel?.load?.({ force: true }) ?? Promise.resolve(),
     ])
     if (latest) setPricingSettings(latest)
@@ -218,11 +223,14 @@ function ModelsPage() {
 
   const view = viewData()
   const all = Array.isArray(view.models) ? view.models : []
-  const providerModels = all.filter(model => provider === 'all' || provider === ALL_CUSTOM || (model.provider || '') === provider)
-  const keyword = state.search.trim().toLowerCase()
-  const shown = all.filter(model => matches(
+  const providerModels = React.useMemo(
+    () => all.filter(model => provider === 'all' || provider === ALL_CUSTOM || (model.provider || '') === provider),
+    [all, provider],
+  )
+  const keyword = deferredSearch.trim().toLowerCase()
+  const shown = React.useMemo(() => all.filter(model => matches(
     model, keyword, provider, state.stateFilter, custom ? 'all' : state.visibilityFilter, custom ? 'all' : state.sourceFilter,
-  ))
+  )), [all, keyword, provider, state.stateFilter, custom, state.visibilityFilter, state.sourceFilter, state.data])
   const sort = state.sort
   const fxRate = pricingSettings?.fx?.rate || 7.2
   const columns = visibleColumns()
@@ -239,22 +247,30 @@ function ModelsPage() {
       : (custom
         ? String(customSource.record(provider)?.name || provider)
         : (builtinCounts.get(provider)?.label || providerLabelOf(provider))))
-  const enabledCount = providerModels.filter(rowEnabled).length
-  const mappedCount = providerModels.filter(model => (model.aliases || []).length > 0).length
+  const enabledCount = React.useMemo(() => providerModels.filter(rowEnabled).length, [providerModels, state.data])
+  const mappedCount = React.useMemo(
+    () => providerModels.filter(model => (model.aliases || []).length > 0).length,
+    [providerModels],
+  )
   const paging = useClientPaging(shown.length, 'models')
 
   React.useEffect(() => {
     paging.goto(1)
   }, [provider, keyword, state.stateFilter, state.visibilityFilter, state.sourceFilter])
 
-  const selectedModels = all.filter(model => selection.has(rowKeyOf(model)))
-  const togglePick = (key: string, next: boolean): void => {
-    const nextSet = new Set(selection)
-    if (next) nextSet.add(key)
-    else nextSet.delete(key)
-    setSelection(nextSet)
-  }
-  const visibleKeys = shown.map(rowKeyOf)
+  const selectedModels = React.useMemo(
+    () => all.filter(model => selection.has(rowKeyOf(model))),
+    [all, selection],
+  )
+  const togglePick = React.useCallback((key: string, next: boolean): void => {
+    setSelection(prev => {
+      const nextSet = new Set(prev)
+      if (next) nextSet.add(key)
+      else nextSet.delete(key)
+      return nextSet
+    })
+  }, [])
+  const visibleKeys = React.useMemo(() => shown.map(rowKeyOf), [shown])
   const allVisiblePicked = visibleKeys.length > 0 && visibleKeys.every(key => selection.has(key))
   const someVisiblePicked = visibleKeys.some(key => selection.has(key))
 
@@ -373,8 +389,8 @@ function ModelsPage() {
       const byEnabled = Number(!rowEnabled(a)) - Number(!rowEnabled(b))
       if (byEnabled !== 0 || sort === 'default') return byEnabled
       if (sort === 'rate-asc' || sort === 'rate-desc') {
-        const left = rateOf(a.credits)
-        const right = rateOf(b.credits)
+        const left = effectiveCreditRateOf(a.pricing, a.credits).rate
+        const right = effectiveCreditRateOf(b.pricing, b.credits).rate
         if (left === null || right === null) return left === right ? 0 : (left === null ? 1 : -1)
         return sort === 'rate-asc' ? left - right : right - left
       }
@@ -385,13 +401,16 @@ function ModelsPage() {
     })
   }
 
-  function modelRow(model: ManageModel) {
-    const picked = selection.has(rowKeyOf(model))
+  const modelRow = (model: ManageModel, virtualIndex?: number, measure?: (el: HTMLTableRowElement | null) => void) => {
+    const rowKey = rowKeyOf(model)
+    const picked = selection.has(rowKey)
     const activeDrawer = Boolean(drawer && drawer.provider === (model.provider || '') && drawer.id === model.id)
     const off = !rowEnabled(model)
     return (
       <TableRow
         key={`${model.provider || ''}\u0001${model.id}`}
+        ref={measure}
+        data-index={virtualIndex}
         className={cn('mm-row-clickable', off && 'off', picked && 'sel', activeDrawer && 'mm-row-active')}
         onClick={event => {
           const target = event.target as HTMLElement | null
@@ -402,13 +421,21 @@ function ModelsPage() {
         }}
       >
         <ModelCell model={model} selection={selection} togglePick={togglePick}
-          setTestTarget={setTestTarget} onOpenDrawer={openDrawer} columns={columns} />
+          setTestTarget={setTestTarget} onOpenDrawer={openDrawer} columns={columns}
+          pricingDisplay={pricingDisplay} pending={state.pending} />
       </TableRow>
     )
   }
 
-  const orderedShown: ManageModel[] = []
-  function body() {
+  type FlatRow =
+    | { kind: 'empty'; key: string; text: string }
+    | { kind: 'group'; key: string; label: string; count: number; continued: boolean }
+    | { kind: 'model'; key: string; model: ManageModel }
+    | { kind: 'more'; key: string; providerKey: string; rest: number }
+    | { kind: 'collapse'; key: string; providerKey: string }
+
+  const { flatRows, orderedShown } = React.useMemo(() => {
+    const ordered: ManageModel[] = []
     if (!providerModels.length) {
       const empty = custom
         ? (!directoryReady()
@@ -423,10 +450,11 @@ function ModelsPage() {
           : builtinCounts.size
             ? t('模型清单为空：已有可用账号，请点「获取模型」拉取目录')
             : t('暂无模型（请先添加账号）'))
-      return <TableRow><TableCell colSpan={columnCount} className='empty'>{empty}</TableCell></TableRow>
+      return { flatRows: [{ kind: 'empty', key: 'empty:prov', text: empty }] as FlatRow[], orderedShown: ordered }
     }
     if (!shown.length) {
-      return <TableRow><TableCell colSpan={columnCount} className='empty'>{keyword ? t('没有匹配「{keyword}」的模型', { keyword }) : t('没有匹配当前筛选的模型')}</TableCell></TableRow>
+      const empty = keyword ? t('没有匹配「{keyword}」的模型', { keyword }) : t('没有匹配当前筛选的模型')
+      return { flatRows: [{ kind: 'empty', key: 'empty:filter', text: empty }] as FlatRow[], orderedShown: ordered }
     }
     const showGroups = provider === 'all' || isAllCustomView()
     const collapsible = showGroups && !keyword && state.stateFilter === 'all' && !paging.paged
@@ -436,7 +464,7 @@ function ModelsPage() {
       if (!groups.has(key)) groups.set(key, { label: model.providerLabel || key || t('未知'), items: [] })
       groups.get(key)?.items.push(model)
     }
-    const rows: React.ReactNode[] = []
+    const list: FlatRow[] = []
     let rowIndex = 0
     for (const [key, group] of groups) {
       sortItems(group.items)
@@ -447,39 +475,75 @@ function ModelsPage() {
       const to = paging.paged ? Math.min(items.length, paging.rangeEnd - rowIndex) : items.length
       const onPage = from < to ? items.slice(from, to) : []
       if (showGroups && onPage.length) {
-        rows.push(
-          <TableRow className='tr-group' key={`group:${key}`}>
-            <TableCell colSpan={columnCount}>
-              <span className='prov-tag'>{group.label}</span>{from > 0 ? t('（续）') : ''}{t('{n} 个模型', { n: group.items.length })}
-            </TableCell>
-          </TableRow>,
-        )
+        list.push({ kind: 'group', key: `group:${key}`, label: group.label, count: group.items.length, continued: from > 0 })
       }
       for (const model of onPage) {
-        orderedShown.push(model)
-        rows.push(modelRow(model))
+        ordered.push(model)
+        list.push({ kind: 'model', key: `${model.provider || ''}\u0001${model.id}`, model })
       }
       rowIndex += items.length
-      if (rest > 0) {
-        rows.push(
-          <TableRow className='tr-more' key={`more:${key}`}>
-            <TableCell colSpan={columnCount}>
-              <Button variant='ghost' size='sm' onClick={() => expandGroup(key)}>{t('展开其余 {n} 个模型 ▾', { n: rest })}</Button>
-            </TableCell>
-          </TableRow>,
-        )
-      } else if (open && collapsible && group.items.length > GROUP_LIMIT) {
-        rows.push(
-          <TableRow className='tr-more' key={`collapse:${key}`}>
-            <TableCell colSpan={columnCount}>
-              <Button variant='ghost' size='sm' onClick={() => collapseGroup(key)}>{t('收起 ▴')}</Button>
-            </TableCell>
-          </TableRow>,
-        )
+      if (rest > 0) list.push({ kind: 'more', key: `more:${key}`, providerKey: key, rest })
+      else if (open && collapsible && group.items.length > GROUP_LIMIT) {
+        list.push({ kind: 'collapse', key: `collapse:${key}`, providerKey: key })
       }
     }
-    return rows
+    return { flatRows: list, orderedShown: ordered }
+  }, [providerModels.length, custom, customMissing, state.data, builtinCounts.size, shown, keyword, provider, state.stateFilter, paging.paged, paging.rangeStart, paging.rangeEnd, state.expanded, sort, fxRate])
+
+  const virtual = flatRows.length > 40
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLTableRowElement>({
+    count: flatRows.length,
+    getScrollElement: () => tableWrapRef.current,
+    estimateSize: index => (flatRows[index]?.kind === 'model' ? 56 : 36),
+    getItemKey: index => flatRows[index]?.key || index,
+    measureElement: el => el.getBoundingClientRect().height,
+    overscan: 8,
+    enabled: virtual,
+  })
+  const renderFlatRow = (item: FlatRow, virtualIndex?: number, measure?: (el: HTMLTableRowElement | null) => void) => {
+    switch (item.kind) {
+      case 'empty':
+        return <TableRow key={item.key}><TableCell colSpan={columnCount} className='empty'>{item.text}</TableCell></TableRow>
+      case 'group':
+        return (
+          <TableRow className='tr-group' key={item.key} ref={measure} data-index={virtualIndex}>
+            <TableCell colSpan={columnCount}>
+              <span className='prov-tag'>{item.label}</span>{item.continued ? t('（续）') : ''}{t('{n} 个模型', { n: item.count })}
+            </TableCell>
+          </TableRow>
+        )
+      case 'model':
+        return modelRow(item.model, virtualIndex, measure)
+      case 'more':
+        return (
+          <TableRow className='tr-more' key={item.key} ref={measure} data-index={virtualIndex}>
+            <TableCell colSpan={columnCount}>
+              <Button variant='ghost' size='sm' onClick={() => expandGroup(item.providerKey)}>{t('展开其余 {n} 个模型 ▾', { n: item.rest })}</Button>
+            </TableCell>
+          </TableRow>
+        )
+      case 'collapse':
+        return (
+          <TableRow className='tr-more' key={item.key} ref={measure} data-index={virtualIndex}>
+            <TableCell colSpan={columnCount}>
+              <Button variant='ghost' size='sm' onClick={() => collapseGroup(item.providerKey)}>{t('收起 ▴')}</Button>
+            </TableCell>
+          </TableRow>
+        )
+    }
   }
+  const tableRows = (() => {
+    if (!virtual) return flatRows.map(item => renderFlatRow(item))
+    const vItems = virtualizer.getVirtualItems()
+    if (!vItems.length) return flatRows.slice(0, 30).map(item => renderFlatRow(item))
+    const topPad = Math.max(0, vItems[0].start)
+    const bottomPad = Math.max(0, virtualizer.getTotalSize() - vItems[vItems.length - 1].end)
+    const out: React.ReactNode[] = []
+    if (topPad > 0) out.push(<TableRow key='mm-pad-top' aria-hidden='true'><TableCell colSpan={columnCount} style={{ height: topPad, padding: 0, border: 0 }} /></TableRow>)
+    for (const vItem of vItems) out.push(renderFlatRow(flatRows[vItem.index], vItem.index, virtualizer.measureElement))
+    if (bottomPad > 0) out.push(<TableRow key='mm-pad-bot' aria-hidden='true'><TableCell colSpan={columnCount} style={{ height: bottomPad, padding: 0, border: 0 }} /></TableRow>)
+    return out
+  })()
 
   const quickProviderOptions = [
     { value: 'all', label: t('全部（{n} 家）', { n: builtinCounts.size }) },
@@ -496,8 +560,6 @@ function ModelsPage() {
     + (!custom && state.sourceFilter !== 'all' ? 1 : 0)
     + (state.sort !== 'default' ? 1 : 0)
     + (String(state.search || '').trim() ? 1 : 0)
-
-  const tableRows = body()
 
   return (
     <>
@@ -649,15 +711,17 @@ function ModelsPage() {
 
             <ModelsBatchBar
               models={selectedModels}
+              onOpenBatchTest={setBatchTestMode}
               onOpenAdvanced={() => setBatchOpen(true)}
               onClear={() => setSelection(new Set())}
             />
 
-            <div className='models-table-wrap'>
+            <div className='models-table-wrap' ref={tableWrapRef}>
               <Table container={false} className='models-table' ref={el => setTableEl(el)}>
                 <colgroup>
                   <col className='c-check' data-col='check' />
                   <col className='c-model' data-col='model' />
+                  <col className='c-fingerprint' data-col='fingerprint' />
                   <col className='c-rate' data-col='rate' />
                   <col className='c-pricing' data-col='pricing' />
                   <col className='c-visibility' data-col='visibility' />
@@ -669,6 +733,7 @@ function ModelsPage() {
                 <TableHeader><TableRow>
                   <TableHead data-col='check'>{allPickNode}</TableHead>
                   <TableHead data-col='model'>{t('上游模型')}</TableHead>
+                  <TableHead data-col='fingerprint' title={t('模型行为指纹探测结论，结果持久化保存在本地，点击单元格可查看详情或重新探测')}>{t('行为指纹')}</TableHead>
                   <TableHead data-col='rate'
                     sortDirection={sort === 'rate-asc' ? 'asc' : sort === 'rate-desc' ? 'desc' : false}
                     sortLabel={sort === 'rate-asc'
@@ -742,6 +807,13 @@ function ModelsPage() {
       {state.customModel ? <CustomModelDialog initial={state.customModel} onClose={closeCustomModel} /> : null}
       {state.capability ? <CapabilityDialog context={state.capability} onClose={closeCapability} /> : null}
       {testTarget ? <ModelTestDialog target={testTarget} onClose={() => setTestTarget(null)} /> : null}
+      {batchTestMode ? (
+        <ModelsBatchTestDialog
+          mode={batchTestMode}
+          models={selectedModels}
+          onClose={() => setBatchTestMode(null)}
+        />
+      ) : null}
       {batchOpen ? (
         <ModelBatchDialog models={selectedModels} onClose={() => setBatchOpen(false)}
           onDone={() => { setSelection(new Set()); setBatchOpen(false) }} />
@@ -767,7 +839,11 @@ function mount(): void {
   if (!section) return
   section.replaceChildren()
   root = createRoot(section)
-  root.render(<ModelsPage />)
+  root.render(
+    <IslandErrorBoundary mode='page' scope='ModelsPage'>
+      <ModelsPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 mountOnPage('gateway', PAGE_SELECTOR, mount)

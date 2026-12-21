@@ -6,7 +6,32 @@ export function timestamp(value) {
   const time = typeof value === "number" && raw > 0 && raw < 1e11 ? raw * 1000 : raw
   return Number.isFinite(time) && time > 0 && time <= 8.64e15 ? Math.round(time) : null
 }
-const text = value => typeof value === "string" ? safeMessage(value).slice(0, 2000) : ""
+const text = value => typeof value === "string" && value ? safeMessage(value).slice(0, 2000) : ""
+
+const BALANCE_STRING_RE = /^([+-])?\s*(?:(US\$|HK\$|NT\$|CN¥|[$¥￥€£])\s*)?([+-])?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*([^\d/\-+~·:|,;()（）\s][^\d/\-+~·:|,;()（）]*))?$/
+const PERCENT_UNIT_RE = /^(?:%|percent(?:age)?)$/i
+const MAGNITUDE_UNIT_RE = /^(?:[kKmMbB](?:$|\s)|[十百千万亿])/
+
+function parseBalance(value) {
+  const direct = number(value)
+  if (direct !== null) return { available: direct, unit: "" }
+  if (typeof value !== "string") return { available: null, unit: "" }
+  if (!value.trim()) return { available: null, unit: "" }
+  const raw = text(value).trim()
+  if (!raw) return { available: null, unit: "" }
+  const match = raw.match(BALANCE_STRING_RE)
+  if (!match) return { available: null, unit: "" }
+  const [, leadingSign, prefix = "", innerSign, digits, rawSuffix = ""] = match
+  if (leadingSign && innerSign) return { available: null, unit: "" }
+  const suffix = rawSuffix.trim()
+  const unit = suffix || prefix
+  if (unit && (PERCENT_UNIT_RE.test(unit) || MAGNITUDE_UNIT_RE.test(unit))) {
+    return { available: null, unit: "" }
+  }
+  const sign = leadingSign || innerSign || ""
+  const parsed = Number(`${sign}${digits.replace(/,/g, "")}`)
+  return Number.isFinite(parsed) ? { available: parsed, unit } : { available: null, unit: "" }
+}
 
 const WINDOW_DISPLAY = { "5h": "5 小时", daily: "每日", weekly: "每周", monthly: "每月" }
 const WINDOW_SPAN = { "5h": 5 * 3600, daily: 24 * 3600, weekly: 7 * 24 * 3600, monthly: 30 * 24 * 3600 }
@@ -187,7 +212,7 @@ export function usageReport(value, providerId = "") {
   const seenKeys = new Set()
   let windows = []
   const modelQuotas = []
-  for (const [index, row] of rawWindows.entries()) {
+  for (const row of rawWindows) {
     const model = text(row.model)
     const pool = text(row.pool)
     const family = text(row.family)
@@ -212,8 +237,15 @@ export function usageReport(value, providerId = "") {
     const code = windowCode(text(row.window) || rawName, metrics.span) || "Allowance"
     const displayName = WINDOW_DISPLAY[code] || rawName || "Allowance"
     const label = group ? `${group} · ${displayName}` : (rawName || "Allowance")
-    let key = group ? `${group}:${code}` : `script-${index}`
-    if (seenKeys.has(key)) key = `${key}-${index}`
+    // 无 group 的窗口改用稳定窗口名派生 key，避免可选窗口出现/消失导致源 id 按下标漂移（#1027）。
+    const stableWindow = rawName.trim() || code || "Allowance"
+    const baseKey = group ? `${group}:${code}` : `script:${stableWindow}`
+    let key = baseKey
+    if (seenKeys.has(key)) {
+      let seq = 2
+      while (seenKeys.has(`${baseKey}-${seq}`)) seq += 1
+      key = `${baseKey}-${seq}`
+    }
     seenKeys.add(key)
     windows.push({
       key,
@@ -246,9 +278,13 @@ export function usageReport(value, providerId = "") {
     throw Object.assign(new Error(text(value.error) || "登录已过期，请重新登录"), { signIn: value.signIn })
   }
   const balanceView = value.balance == null ? null : text(String(value.balance))
+  const parsedBalance = parseBalance(value.balance)
+  const explicitUnit = typeof value.unit === "string" && value.unit.trim() ? text(value.unit).trim() : ""
+  const balanceUnit = explicitUnit || parsedBalance.unit
   const percentOnly = value.balance == null && windows.length > 0
     && windows.some(row => row.remainingPercent !== null)
     && windows.every(row => row.remaining === null && row.limit === null && !row.unit && !row.unlimited)
+  const unit = percentOnly ? "%" : balanceUnit
   const quotaSources = buildQuotaSources(windows, text(providerId))
   const collapsedModelQuotas = collapseModelQuotas(modelQuotas)
   const empty = value.empty === true && !hasReadings && !value.error
@@ -256,13 +292,13 @@ export function usageReport(value, providerId = "") {
     success: true,
     windows,
     ...(collapsedModelQuotas.length ? { modelQuotas: collapsedModelQuotas } : {}),
-    ...(percentOnly ? { unit: "%" } : {}),
+    ...(unit ? { unit } : {}),
     ...(quotaSources.length ? { quotaSources } : {}),
     user: text(value.user),
     signIn: text(value.signIn),
     resets: value.resets && typeof value.resets === "object" ? value.resets : null,
     subscription: value.plan ? { planName: text(value.plan), expiresAt: timestamp(value.until), renew: text(value.renew) } : null,
-    available: number(value.balance),
+    available: parsedBalance.available,
     availableView: balanceView,
     balanceView,
     warnings: value.error ? [text(value.error)] : [],

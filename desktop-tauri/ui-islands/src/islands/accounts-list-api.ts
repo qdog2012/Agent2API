@@ -4,8 +4,22 @@ import type { AccountListPage, AccountListQuery } from '../../../ui-shared/accou
 
 const details = new Map<string, { account: AccountRecord; signature: string }>()
 const pending = new Map<string, Promise<AccountRecord>>()
+const inflightQueries = new Map<string, Promise<AccountListPage<AccountRecord>>>()
+const ACCOUNT_QUERY_TIMEOUT_MS = 25_000
 let detailsRevision = 0
 export const accountDetailsRevision = (): number => detailsRevision
+
+function withQueryTimeout<T>(task: Promise<T>, timeoutMs = ACCOUNT_QUERY_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    task,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(t('详情读取超时'))), timeoutMs)
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
 
 export function invalidateAccountDetails(ids: readonly string[]): void {
   let changed = false
@@ -71,7 +85,7 @@ export async function ensureAccountDetails(id: string): Promise<AccountRecord> {
     task = Promise.resolve().then(async () => {
       const api = shared().workbuddyDesktop
       if (!api?.getAccount) throw new Error(t('账号详情读取不可用，请更新网关后重试'))
-      const account = await api.getAccount(id)
+      const account = await withQueryTimeout(api.getAccount(id))
       if (!account || account.id !== id) throw new Error(t('账号详情响应异常，请刷新后重试'))
       return cacheAccountDetails([account])[0]
     }).finally(() => pending.delete(id))
@@ -83,11 +97,21 @@ export async function ensureAccountDetails(id: string): Promise<AccountRecord> {
 export async function queryAccountPage(query: AccountListQuery): Promise<AccountListPage<AccountRecord>> {
   const api = shared().workbuddyDesktop
   if (!api?.queryAccounts) throw new Error(t('账号分页接口不可用，请更新网关后重试'))
-  const page = await api.queryAccounts({ ...query, utcOffsetMinutes: -new Date().getTimezoneOffset() })
-  if (!Array.isArray(page?.accounts) || !Array.isArray(page.groups) || !Number.isFinite(page.total)) {
-    throw new Error(t('账号分页响应异常，请刷新后重试'))
-  }
-  return { ...page, accounts: cacheAccountDetails(page.accounts) }
+  const payload = { ...query, utcOffsetMinutes: -new Date().getTimezoneOffset() }
+  const cacheKey = JSON.stringify(payload)
+  const existing = inflightQueries.get(cacheKey)
+  if (existing) return existing
+  const task = (async () => {
+    const page = await withQueryTimeout(api.queryAccounts(payload))
+    if (!Array.isArray(page?.accounts) || !Array.isArray(page.groups) || !Number.isFinite(page.total)) {
+      throw new Error(t('账号分页响应异常，请刷新后重试'))
+    }
+    return { ...page, accounts: cacheAccountDetails(page.accounts) }
+  })().finally(() => {
+    if (inflightQueries.get(cacheKey) === task) inflightQueries.delete(cacheKey)
+  })
+  inflightQueries.set(cacheKey, task)
+  return task
 }
 
 export async function ensureAccountsDetails(ids: string[]): Promise<void> {

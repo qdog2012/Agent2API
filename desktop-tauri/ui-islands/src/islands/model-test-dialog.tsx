@@ -23,6 +23,7 @@
 import * as React from 'react'
 import {
   Badge, Button, Collapsible, CollapsibleContent, CollapsibleTrigger,
+  Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList, ComboboxTrigger, ComboboxValue,
   Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle,
   Input, Label, MultiSelect, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
   Switch, Textarea, Tooltip, TooltipContent, TooltipTrigger,
@@ -35,7 +36,7 @@ import {
 } from './accounts-shared'
 import * as customSource from './models-custom-source'
 import type { ManageModel } from './models-custom-source'
-import { levels as reasoningLevels } from './models-reasoning'
+import { POSITIVE_REASONING_LEVELS, levels as reasoningLevels, modelReasoning } from './models-reasoning'
 import {
   bindingsOf, errorMessage, getSnapshot, levelOf, modelRowOf, providerLabelOf, toast,
 } from './models-panel-state'
@@ -47,6 +48,12 @@ import { useRememberedModelApiKey } from '../../../ui-shared/model-api-key-memor
 import { gatewayBase } from './assistant-state'
 import { ModelTestResult, modelTestOk as isOk, type ModelTestSlot as Slot, type TestModelResponse } from './model-test-result'
 import {
+  beginConnectivityTest,
+  cancelConnectivityRun,
+  finishConnectivityTest,
+  updateConnectivityRunning,
+} from './model-test-store'
+import {
   DEFAULT_IMAGE_EDIT_PROMPT,
   DEFAULT_IMAGE_GENERATE_PROMPT,
   ModelTestImageControls,
@@ -57,7 +64,12 @@ import {
   type ModelFingerprintSlot,
 } from './model-fingerprint-result'
 import {
+  clearLastFingerprint,
+  fingerprintVerdictMeta,
+  isFingerprintStale,
+  setFingerprintBankBuiltAt,
   setLastFingerprint,
+  useLastFingerprint,
   type FingerprintAnalysis,
   type FingerprintBankStatus,
   type FingerprintChallenge,
@@ -118,12 +130,84 @@ function bridge(): WindowBridge {
 
 /* ─── 常量 ─────────────────────────────────── */
 
-const DEFAULT_PROMPT = '你好'
+export const DEFAULT_PROMPT = '你好'
 const MAX_PROMPT_CHARS = 4000
-const DEFAULT_TIMEOUT_SECS = 180
-const MIN_TIMEOUT_SECS = 10
-const MAX_TIMEOUT_SECS = 600
+export const DEFAULT_TIMEOUT_SECS = 180
+export const MIN_TIMEOUT_SECS = 10
+export const MAX_TIMEOUT_SECS = 600
 const REF_UNSET = '__unset__'
+
+export type FingerprintRefOption = {
+  value: string
+  label: string
+  searchText?: string
+}
+
+const COMPACT_SEPARATORS = /[\s\-_./:]+/g
+
+export function matchesFingerprintRefModel(
+  item: FingerprintRefOption,
+  query: string,
+): boolean {
+  const trimmed = query.trim().toLowerCase()
+  if (!trimmed) return true
+
+  const haystack = `${item.label} ${item.value} ${item.searchText || ''}`.toLowerCase()
+  if (haystack.includes(trimmed)) return true
+
+  const compactHaystack = haystack.replace(COMPACT_SEPARATORS, '')
+  const compactQuery = trimmed.replace(COMPACT_SEPARATORS, '')
+  if (compactQuery && compactHaystack.includes(compactQuery)) return true
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean)
+  return tokens.length > 1 && tokens.every(token => {
+    if (haystack.includes(token)) return true
+    const compactToken = token.replace(COMPACT_SEPARATORS, '')
+    return Boolean(compactToken) && compactHaystack.includes(compactToken)
+  })
+}
+export const DEFAULT_FINGERPRINT_PROBE_ROUNDS = '3'
+
+/** 从可用思考档位中选出最高档；无可用档位时回落空串（跟随映射）。 */
+export function highestReasoningLevel(levels: readonly string[]): string {
+  if (!levels.length) return ''
+  let best = ''
+  let bestRank = -1
+  for (const raw of levels) {
+    const level = raw.trim()
+    if (!level) continue
+    const rank = POSITIVE_REASONING_LEVELS.indexOf(
+      level.toLowerCase() as (typeof POSITIVE_REASONING_LEVELS)[number],
+    )
+    if (rank > bestRank) {
+      bestRank = rank
+      best = level
+    }
+  }
+  if (best) return best
+  return levels[levels.length - 1]?.trim() || ''
+}
+
+/**
+ * 计算测试弹窗的默认思考等级（空串 = 跟随映射）：
+ * - 非对话模型或指纹检测模式：保持跟随映射，避免高思考档导致探针慢/截断/得分漂移；
+ * - 该行已启用且映射已绑定思考等级：保持跟随映射，避免界面显示与实际映射覆盖冲突；
+ * - 仅当模型明确声明了支持的思考档位且未禁用绑定时，自动选中其支持的最高正向档位，
+ *   未声明思考能力的模型不回落注入通用最高档（避免向不识别参数的自定义/普通上游发送 max）。
+ */
+export function defaultTestReasoning(options: {
+  mode: ModelTestMode
+  isNonChat: boolean
+  model?: ManageModel | null
+  hasActiveBoundLevel?: boolean
+}): string {
+  const { mode, isNonChat, model, hasActiveBoundLevel = false } = options
+  if (isNonChat || mode !== 'connectivity' || !model || hasActiveBoundLevel) return ''
+  const info = modelReasoning(model)
+  if (!info.declared || info.bindingSupported === false) return ''
+  const declaredPositive = info.levels.filter(level => !['off', 'none'].includes(level.toLowerCase()))
+  return highestReasoningLevel(declaredPositive)
+}
 
 const FALLBACK_PROTOCOLS: Array<{ value: string; label: string }> = [
   { value: 'chat_completions', label: 'OpenAI - Chat Completions' },
@@ -191,7 +275,7 @@ function pickSummaryForTable(slots: ModelFingerprintSlot[]): FingerprintAnalysis
     || analyses[0]
 }
 
-function imageCapabilitiesOf(model?: ManageModel | null): {
+export function imageCapabilitiesOf(model?: ManageModel | null): {
   isImage: boolean
   supportsGen: boolean
   supportsEdit: boolean
@@ -251,6 +335,7 @@ function useClock(active: boolean): number {
 export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; onClose: () => void }) {
   const provider = target.provider
   const model = modelRowOf(provider, target.id)
+  const savedFingerprint = useLastFingerprint(provider, target.id)
   const imageCaps = imageCapabilitiesOf(model)
   const isImage = imageCaps.isImage
   const isEmbedding = Boolean(model && (
@@ -300,22 +385,61 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const [refImages, setRefImages] = React.useState<string[]>([])
   const isImageEdit = isImage && protocol === 'images_edits'
 
-  // 指纹检测参数（对照模型默认不指定）
+  const levelOptions = model && !isNonChat
+    ? reasoningLevels(getSnapshot().data, model)
+        .filter(level => !['off', 'none'].includes(level.toLowerCase()))
+    : []
+  const defaultClosed = Boolean(model && bindingsOf(model).find(binding => binding.isDefault)?.enabled === false)
+  const boundLevel = model ? levelOf(model.id, model.id, provider) : ''
+  const hasActiveBoundLevel = !defaultClosed && Boolean(boundLevel)
+  const defaultReasoningFor = (nextMode: ModelTestMode): string => defaultTestReasoning({
+    mode: nextMode,
+    isNonChat,
+    model,
+    hasActiveBoundLevel,
+  })
+  const initialReasoning = defaultReasoningFor(mode)
+
+  // 指纹检测参数（对照模型默认不指定，探测轮数默认 3 轮）
   const [refModel, setRefModel] = React.useState<string>(REF_UNSET)
-  const [probeRoundsKey, setProbeRoundsKey] = React.useState<string>('2')
+  const [refModelSearch, setRefModelSearch] = React.useState('')
+  const [probeRoundsKey, setProbeRoundsKey] = React.useState<string>(DEFAULT_FINGERPRINT_PROBE_ROUNDS)
   const [bankStatus, setBankStatus] = React.useState<FingerprintBankStatus | null>(null)
   const [sampleProbe, setSampleProbe] = React.useState<string>('')
   const [probePreviewOpen, setProbePreviewOpen] = React.useState(false)
   const [bankBusy, setBankBusy] = React.useState(false)
   const bankAutoFetchedRef = React.useRef(false)
 
+  const [proxy, setProxy] = React.useState('')
+  const [pool, setPool] = React.useState<PoolItem[] | null>(null)
+  const [poolError, setPoolError] = React.useState('')
+  const [reasoning, setReasoning] = React.useState(() => initialReasoning)
+  const reasoningTouchedRef = React.useRef(false)
+  const defaultReasoningForRef = React.useRef(defaultReasoningFor)
+  defaultReasoningForRef.current = defaultReasoningFor
+
   React.useEffect(() => {
+    const nextMode: ModelTestMode = !isNonChat && target.initialMode === 'fingerprint' ? 'fingerprint' : 'connectivity'
+    setMode(nextMode)
     setProtocol(defaultProtocol)
     setPrompt(defaultPromptFor(defaultProtocol))
     setImageSize('')
     setRefImages([])
-    if (isNonChat) setMode('connectivity')
-  }, [target.provider, target.id, defaultProtocol, isNonChat])
+    reasoningTouchedRef.current = false
+    setReasoning(defaultReasoningForRef.current(nextMode))
+  }, [target.provider, target.id, target.initialMode, defaultProtocol, isNonChat])
+
+  React.useEffect(() => {
+    setRefModel(REF_UNSET)
+    setRefModelSearch('')
+  }, [target.provider, target.id])
+
+  function handleModeChange(next: ModelTestMode): void {
+    setMode(next)
+    if (!reasoningTouchedRef.current) {
+      setReasoning(defaultReasoningFor(next))
+    }
+  }
 
   function handleProtocolChange(next: string): void {
     const prevDefault = defaultPromptFor(protocol)
@@ -324,11 +448,6 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       setPrompt(defaultPromptFor(next))
     }
   }
-
-  const [proxy, setProxy] = React.useState('')
-  const [pool, setPool] = React.useState<PoolItem[] | null>(null)
-  const [poolError, setPoolError] = React.useState('')
-  const [reasoning, setReasoning] = React.useState('')
   const [stream, setStream] = React.useState(true)
   const [timeoutInput, setTimeoutInput] = React.useState(String(DEFAULT_TIMEOUT_SECS))
   const keyState = useModelApiKeys(async () => {
@@ -352,6 +471,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const [folds, setFolds] = React.useState<ReadonlySet<string>>(() => new Set())
 
   const seq = React.useRef(0)
+  const connRunTokenRef = React.useRef('')
   const slotsRef = React.useRef<Slot[]>([])
   slotsRef.current = slots
   const fpSlotsRef = React.useRef<ModelFingerprintSlot[]>([])
@@ -396,7 +516,10 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       try {
         const res = await api.getFingerprintStatus()
         if (!alive || !res) return
-        if (res.status) setBankStatus(res.status)
+        if (res.status) {
+          setBankStatus(res.status)
+          setFingerprintBankBuiltAt(res.status.built_at)
+        }
         if (res.sample_probe) setSampleProbe(res.sample_probe)
         if (res.status && !res.status.ready && !bankAutoFetchedRef.current && api.refreshFingerprintBank) {
           bankAutoFetchedRef.current = true
@@ -404,7 +527,10 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
           try {
             const refreshed = await api.refreshFingerprintBank()
             if (!alive || !refreshed) return
-            if (refreshed.status) setBankStatus(refreshed.status)
+            if (refreshed.status) {
+              setBankStatus(refreshed.status)
+              setFingerprintBankBuiltAt(refreshed.status.built_at)
+            }
             if (refreshed.sample_probe) setSampleProbe(refreshed.sample_probe)
           } finally {
             if (alive) setBankBusy(false)
@@ -423,7 +549,10 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     setBankBusy(true)
     try {
       const res = await api.refreshFingerprintBank()
-      if (res?.status) setBankStatus(res.status)
+      if (res?.status) {
+        setBankStatus(res.status)
+        setFingerprintBankBuiltAt(res.status.built_at)
+      }
       if (res?.sample_probe) setSampleProbe(res.sample_probe)
       if (res?.status?.ready) {
         toast(res.message || t('本地指纹库已就绪'))
@@ -437,11 +566,15 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }, [bankBusy])
 
-  /** 中止在途请求：seq 自增 + 逐个置位取消令牌 */
+  /** 中止在途请求：seq 自增 + 逐个置位取消令牌 + 复位列表行测试胶囊 */
   const abort = React.useCallback((quiet = false) => {
     const inflightConn = slotsRef.current.filter(slot => slot.state === 'running')
     const inflightFp = fpSlotsRef.current.filter(slot => slot.state === 'running' || slot.supplementing)
     seq.current += 1
+    if (connRunTokenRef.current) {
+      cancelConnectivityRun(connRunTokenRef.current)
+      connRunTokenRef.current = ''
+    }
     for (const slot of inflightConn) {
       void bridge().workbuddyDesktop?.terminateStatsRequest?.(slot.testId)?.catch(() => {})
     }
@@ -468,8 +601,43 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     return value
   }
 
+  function publishConnectivityOutcome(runToken: string, finalSlots: Slot[]): void {
+    const okSlots = finalSlots.filter(isOk)
+    if (okSlots.length > 0) {
+      const best = [...okSlots].sort((a, b) => {
+        const left = a.result?.ttfb_ms ?? a.result?.duration_ms ?? Number.MAX_SAFE_INTEGER
+        const right = b.result?.ttfb_ms ?? b.result?.duration_ms ?? Number.MAX_SAFE_INTEGER
+        return left - right
+      })[0]
+      const status = typeof best.result?.status === 'number' ? best.result.status : null
+      finishConnectivityTest(provider, target.id, runToken, {
+        status: 'ok',
+        ttftMs: typeof best.result?.ttfb_ms === 'number' ? best.result.ttfb_ms : null,
+        totalMs: typeof best.result?.duration_ms === 'number' ? best.result.duration_ms : null,
+        httpStatus: status,
+        summary: finalSlots.length > 1
+          ? t('{ok}/{total} 个账号连通正常（HTTP {status}）', {
+            ok: okSlots.length,
+            total: finalSlots.length,
+            status: status || 200,
+          })
+          : t('连通正常（HTTP {status}）', { status: status || 200 }),
+      })
+      return
+    }
+    const firstFail = finalSlots[0]
+    const status = typeof firstFail?.result?.status === 'number' ? firstFail.result.status : null
+    const summary = firstFail?.transport
+      || String(firstFail?.result?.error || t('上游返回 HTTP {status}', { status: status || 0 }))
+    finishConnectivityTest(provider, target.id, runToken, {
+      status: 'fail',
+      httpStatus: status,
+      summary,
+    })
+  }
+
   /** 连通性测试：单账号发送 */
-  async function sendConnectivity(slot: Slot, timeoutSecs: number, runId: number): Promise<void> {
+  async function sendConnectivity(slot: Slot, timeoutSecs: number, runId: number, runToken: string): Promise<void> {
     const effectiveProtocol = isImage
       ? (protocol === 'images_edits' && imageCaps.supportsEdit ? 'images_edits' : (imageCaps.supportsGen ? 'images_generations' : 'images_edits'))
       : isEmbedding
@@ -496,7 +664,22 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
     const settle = (patch: Partial<Slot>): void => {
       if (seq.current !== runId) return
-      setSlots(previous => previous.map(item => (item.testId === slot.testId ? { ...item, ...patch } : item)))
+      setSlots(previous => {
+        const next = previous.map(item => (item.testId === slot.testId ? { ...item, ...patch } : item))
+        const doneCount = next.filter(item => item.state === 'done').length
+        if (doneCount < next.length) {
+          updateConnectivityRunning(
+            provider,
+            target.id,
+            runToken,
+            t('测试中（{done}/{total}）…', { done: doneCount, total: next.length }),
+          )
+        } else if (next.length > 0) {
+          publishConnectivityOutcome(runToken, next)
+          if (connRunTokenRef.current === runToken) connRunTokenRef.current = ''
+        }
+        return next
+      })
     }
     try {
       const key = selectedKeyRef.current
@@ -675,9 +858,21 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         reference_model: referenceModel,
       })
       if (seq.current !== runId) return
-      if (analyzed?.status) setBankStatus(analyzed.status)
+      if (analyzed?.status) {
+        setBankStatus(analyzed.status)
+        setFingerprintBankBuiltAt(analyzed.status.built_at)
+      }
       if (!analyzed?.analysis) throw new Error(t('指纹评分返回为空'))
 
+      if (analyzed.analysis.used_outputs < analyzed.analysis.total_outputs) {
+        setFolds(previous => {
+          const foldKey = `fp-${slot.accountId}`
+          if (previous.has(foldKey)) return previous
+          const next = new Set(previous)
+          next.add(foldKey)
+          return next
+        })
+      }
       setFpSlots(prev => {
         const next = prev.map(item =>
           item.accountId === slot.accountId
@@ -691,6 +886,8 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             topModel: summary.prediction_name || summary.prediction,
             probability: summary.probability,
             summary: summary.summary,
+            referenceModel: summary.reference_model ?? referenceModel,
+            bankBuiltAt: summary.bank_built_at || analyzed.status?.built_at || bankStatus?.built_at || '',
           })
         }
         return next
@@ -704,10 +901,16 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }
 
-  /** 单账号原地补测 1 轮（补齐至 3 轮后解锁闭集校准置信度） */
+  /** 单账号原地补测 1 轮（补齐至 3 轮有效样本后解锁闭集校准置信度，含失效轮次上限保护） */
   async function supplementAccount(accountId: string): Promise<void> {
+    const MAX_FINGERPRINT_ATTEMPTS = 6
     const targetSlot = fpSlotsRef.current.find(s => s.accountId === accountId)
-    if (!targetSlot || targetSlot.rounds.length >= 3 || targetSlot.supplementing) return
+    if (
+      !targetSlot
+      || !targetSlot.analysis?.can_supplement
+      || targetSlot.rounds.length >= MAX_FINGERPRINT_ATTEMPTS
+      || targetSlot.supplementing
+    ) return
     const key = selectedKeyRef.current
     const api = bridge().workbuddyDesktop
     if (!key || !api?.generateFingerprintChallenges || !api?.analyzeFingerprint) {
@@ -741,9 +944,23 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         reference_model: referenceModel,
       })
       if (seq.current !== runId) return
-      if (analyzed?.status) setBankStatus(analyzed.status)
+      if (analyzed?.status) {
+        setBankStatus(analyzed.status)
+        setFingerprintBankBuiltAt(analyzed.status.built_at)
+      }
       if (!analyzed?.analysis) throw new Error(t('补测评分返回为空'))
 
+      const newDiag = analyzed.analysis.diagnostics[mergedRounds.length - 1]
+      const newRoundAccepted = !probeRes.record.error && Boolean(newDiag?.accepted)
+      if (!newRoundAccepted) {
+        setFolds(previous => {
+          const foldKey = `fp-${accountId}`
+          if (previous.has(foldKey)) return previous
+          const next = new Set(previous)
+          next.add(foldKey)
+          return next
+        })
+      }
       setFpSlots(prev => {
         const next = prev.map(item =>
           item.accountId === accountId
@@ -765,11 +982,28 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             topModel: summary.prediction_name || summary.prediction,
             probability: summary.probability,
             summary: summary.summary,
+            referenceModel: summary.reference_model ?? referenceModel,
+            bankBuiltAt: summary.bank_built_at || analyzed.status?.built_at || bankStatus?.built_at || '',
           })
         }
         return next
       })
-      toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
+      if (probeRes.record.error) {
+        toast(
+          t('第 {n} 轮补测失败：{error}', { n: nextRoundNo, error: probeRes.record.error }),
+          'err',
+        )
+      } else if (!newDiag?.accepted) {
+        toast(
+          t('第 {n} 轮补测有效数字不足，未计入（当前有效 {used}/3 轮）', {
+            n: nextRoundNo,
+            used: analyzed.analysis.used_outputs,
+          }),
+          'err',
+        )
+      } else {
+        toast(t('已完成第 {n} 轮补测，指纹结论已更新', { n: nextRoundNo }))
+      }
     } catch (error) {
       if (seq.current !== runId) return
       setFpSlots(prev =>
@@ -805,6 +1039,10 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       toast(t('超时时间需填写 {min}～{max} 之间的整数（秒）', { min: MIN_TIMEOUT_SECS, max: MAX_TIMEOUT_SECS }), 'err')
       return
     }
+    if (connRunTokenRef.current) {
+      cancelConnectivityRun(connRunTokenRef.current)
+      connRunTokenRef.current = ''
+    }
     const runId = seq.current + 1
     seq.current = runId
     const startedAt = Date.now()
@@ -813,6 +1051,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     if (mode === 'connectivity' || isNonChat) {
       setResultMode('connectivity')
       setFpSlots([])
+      const runToken = `single-${runId}-${newTestId()}`
+      connRunTokenRef.current = runToken
+      beginConnectivityTest(provider, target.id, runToken, t('测试中…'))
       const next: Slot[] = chosen.map(account => ({
         accountId: account.id,
         label: accountLabel(account),
@@ -822,11 +1063,11 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         state: 'running',
       }))
       setSlots(next)
-      for (const slot of next) void sendConnectivity(slot, timeoutSecs, runId)
+      for (const slot of next) void sendConnectivity(slot, timeoutSecs, runId, runToken)
       return
     }
 
-    const totalRounds = Math.min(3, Math.max(1, Number(probeRoundsKey) || 2))
+    const totalRounds = Math.min(3, Math.max(1, Number(probeRoundsKey) || Number(DEFAULT_FINGERPRINT_PROBE_ROUNDS)))
     const referenceModel = refModel === REF_UNSET ? null : refModel
     setResultMode('fingerprint')
     setSlots([])
@@ -877,13 +1118,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     )
   }
 
-  const defaultClosed = bindingsOf(model).find(binding => binding.isDefault)?.enabled === false
-  const boundLevel = levelOf(model.id, model.id, provider)
   const aliases = bindingsOf(model)
     .filter(binding => !binding.isDefault)
     .map(binding => binding.alias)
-  const levelOptions = reasoningLevels(getSnapshot().data, model)
-    .filter(level => level !== 'off' && level !== 'none')
   const followLabel = defaultClosed
     ? t('跟随映射（该行未启用，本次不注入）')
     : boundLevel ? t('跟随映射（当前 {level}）', { level: boundLevel }) : t('跟随映射（未绑定等级）')
@@ -946,8 +1183,8 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const proxyLabel = proxyItems.find(item => item.value === proxy)?.label || t('跟随账号配置')
 
   const probeRoundOptions = [
-    { value: '2', label: t('标准（2 轮 · 推荐，约 1.8k–3k Token）') },
-    { value: '3', label: t('精准（3 轮 · 计算闭集置信度，约 3k–4.5k Token）') },
+    { value: '3', label: t('精准（3 轮 · 推荐，计算闭集置信度，约 3k–4.5k Token）') },
+    { value: '2', label: t('标准（2 轮 · 约 1.8k–3k Token）') },
     { value: '1', label: t('快速（1 轮 · 仅初筛排序，约 900 Token）') },
   ]
   const probeRoundLabel = probeRoundOptions.find(o => o.value === probeRoundsKey)?.label || probeRoundOptions[0].label
@@ -956,6 +1193,15 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const refModelLabel = refModel === REF_UNSET
     ? t('暂不指定（盲测）')
     : (bankModels.find(m => m.id === refModel)?.display_name || refModel)
+  const refModelOptions: FingerprintRefOption[] = [
+    { value: REF_UNSET, label: t('暂不指定（盲测）'), searchText: 'blind unset none' },
+    ...bankModels.map(item => ({
+      value: item.id,
+      label: item.display_name || item.id,
+      searchText: [item.id, item.display_name, item.family, item.family_name].filter(Boolean).join(' '),
+    })),
+  ]
+  const selectedRefOption = refModelOptions.find(option => option.value === refModel) ?? null
 
   const accountOptions = usable.map(account => ({
     value: account.id,
@@ -1091,7 +1337,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
               <SegmentedControl
                 aria-label={t('测试模式')}
                 value={mode}
-                onValueChange={val => setMode(val as ModelTestMode)}
+                onValueChange={val => handleModeChange(val as ModelTestMode)}
                 options={[
                   { value: 'connectivity', label: t('连通性测试') },
                   { value: 'fingerprint', label: t('指纹检测') },
@@ -1126,6 +1372,47 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
 
           {mode === 'fingerprint' && !isNonChat ? (
             <div className='flex flex-col gap-3'>
+              {savedFingerprint ? (() => {
+                const savedMeta = fingerprintVerdictMeta(savedFingerprint.verdict)
+                const savedProb = typeof savedFingerprint.probability === 'number'
+                  ? `${Math.round(savedFingerprint.probability * 100)}%`
+                  : ''
+                const stale = isFingerprintStale(savedFingerprint, bankStatus?.built_at)
+                return (
+                  <div className='flex flex-col gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2.5 text-xs'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      <span className='font-medium text-foreground'>{t('已固化指纹')}</span>
+                      <Badge variant={savedMeta.variant} shape='tag'>{savedMeta.label}</Badge>
+                      {savedProb ? <span className='font-mono text-[11px] text-subtle'>{savedProb}</span> : null}
+                      {savedFingerprint.topModel ? (
+                        <span className='min-w-0 truncate text-subtle'>{savedFingerprint.topModel}</span>
+                      ) : null}
+                      <span className='ml-auto font-mono text-[11px] text-subtle'>{savedFingerprint.at}</span>
+                      <Button
+                        variant='ghost'
+                        size='2xs'
+                        type='button'
+                        onClick={() => {
+                          void clearLastFingerprint(provider, target.id).then(ok => {
+                            if (ok) toast(t('已清除该模型的指纹标记'))
+                            else toast(t('清除指纹标记失败，请稍后重试'), 'err')
+                          })
+                        }}
+                      >
+                        {t('清除标记')}
+                      </Button>
+                    </div>
+                    {savedFingerprint.summary ? (
+                      <p className='text-[11.5px] leading-[1.55] text-subtle'>{savedFingerprint.summary}</p>
+                    ) : null}
+                    {stale ? (
+                      <p className='text-[11.5px] leading-[1.55] text-warning'>
+                        {t('指纹参考库已更新，当前仍保留旧标记，可按需重新探测以刷新。')}
+                      </p>
+                    ) : null}
+                  </div>
+                )
+              })() : null}
               <div className='grid grid-cols-1 gap-4 sm:grid-cols-2'>
                 <div className='flex flex-col gap-1.5'>
                   <div className='flex items-center gap-1.5'>
@@ -1135,19 +1422,30 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                       <TooltipContent>{t('默认不指定（盲测），仅用于核对最匹配结果是否与标称一致，不影响候选排名。')}</TooltipContent>
                     </Tooltip>
                   </div>
-                  <Select value={refModel} onValueChange={next => setRefModel(String(next))}>
-                    <SelectTrigger id='model-test-fp-ref' className='w-full'>
-                      <SelectValue className='min-w-0 truncate'>{refModelLabel}</SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={REF_UNSET}>{t('暂不指定（盲测）')}</SelectItem>
-                      {bankModels.map(item => (
-                        <SelectItem key={item.id} value={item.id}>
-                          {item.display_name || item.id}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <Combobox items={refModelOptions} value={selectedRefOption}
+                    inputValue={refModelSearch} onInputValueChange={setRefModelSearch}
+                    onOpenChange={() => setRefModelSearch('')}
+                    itemToStringLabel={item => item.label} itemToStringValue={item => item.value}
+                    isItemEqualToValue={(item, current) => item.value === current.value}
+                    filter={(item, query) => matchesFingerprintRefModel(item, query)}
+                    onValueChange={item => { if (item) setRefModel(item.value) }}>
+                    <ComboboxTrigger id='model-test-fp-ref' className='w-full' title={refModelLabel}>
+                      <ComboboxValue>
+                        <span className='min-w-0 truncate'>{refModelLabel}</span>
+                      </ComboboxValue>
+                    </ComboboxTrigger>
+                    <ComboboxContent>
+                      <ComboboxInput placeholder={t('搜索模型…')} aria-label={t('搜索模型…')} autoComplete='off' />
+                      <ComboboxEmpty>{t('没有匹配的选项')}</ComboboxEmpty>
+                      <ComboboxList>
+                        {(item: FingerprintRefOption) => (
+                          <ComboboxItem key={item.value} value={item} title={item.label}>
+                            {item.label}
+                          </ComboboxItem>
+                        )}
+                      </ComboboxList>
+                    </ComboboxContent>
+                  </Combobox>
                 </div>
 
                 <div className='flex flex-col gap-1.5'>
@@ -1155,7 +1453,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                     <Label htmlFor='model-test-fp-rounds'>{t('探测轮数')}</Label>
                     <Tooltip>
                       <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('探测轮数说明')} />}>?</TooltipTrigger>
-                      <TooltipContent>{t('每轮开独立新会话发 1 条随机整数探针。默认 2 轮兼顾速度与排序；选 3 轮或在结果页点「补测 1 轮」补齐至 3 轮可计算闭集校准置信度。')}</TooltipContent>
+                      <TooltipContent>{t('每轮开独立新会话发 1 条随机整数探针。默认 3 轮可直接计算闭集校准置信度；选 1～2 轮可加快速度，也可在结果页点「补测 1 轮」补齐至 3 轮。')}</TooltipContent>
                     </Tooltip>
                   </div>
                   <Select value={probeRoundsKey} onValueChange={next => setProbeRoundsKey(String(next))}>
@@ -1319,7 +1617,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             <div className='grid grid-cols-1 gap-4 sm:grid-cols-3'>
               <div className='flex flex-col gap-1.5'>
                 <Label htmlFor='model-test-reasoning'>{t('思考等级')}</Label>
-                <Select value={reasoning} onValueChange={next => setReasoning(String(next))}>
+                <Select value={reasoning} onValueChange={next => { reasoningTouchedRef.current = true; setReasoning(String(next)) }}>
                   <SelectTrigger id='model-test-reasoning' className='w-full'>
                     <SelectValue className='min-w-0 truncate'>
                       {reasoning ? t('{level}（本次指定）', { level: reasoning }) : followLabel}

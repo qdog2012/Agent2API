@@ -72,6 +72,7 @@
 ```
 
 - `origins`: exact `https://host[:port]` origins or constrained single-label subdomain wildcards (`https://*.<registrable-domain>`, default port 443 only; no multi-level wildcards, no paths/queries/credentials, no reserved/local/public-suffix/shared multi-tenant hosting domains; direct connections block private/loopback IPs and redirects remain disabled).
+- `sanitize_rules` (optional, after `3.6.11`): static outbound keyword-replacement rules that apply **only** to this plugin's own provider (never affecting global rules or other providers). Up to **32** rules per plugin; `id` (1–64 ASCII `[A-Za-z0-9_-]`, unique within the plugin), `name` (1–128 chars), `enabled` (default `true`), `matchType` (`"literal"` or `"regex"`), `pattern` (1–1024 chars), `replacement` (0–1024 chars; empty string deletes matches), `repeat` (boolean; `true` only allowed for regex deletions), `roles` (optional subset of `system`/`developer`/`user`/`assistant`/`tool`/`function`). Users can toggle, edit, delete, or restore defaults in **Settings → Security → Keyword Replacement**, and user edits/deletions persist across plugin upgrades.
 - Keep `"verified": false` until live-account verification passes.
 
 ## 3. Common Host Capabilities (`requires`)
@@ -172,6 +173,28 @@ cargo build --release --target wasm32-unknown-unknown
 Rename `target/wasm32-unknown-unknown/release/<crate>.wasm` to match `pack.json.entry["wasm32-unknown-unknown"]`, zip it together with `pack.json`, `wasm.json`, and `assets/` at ZIP root as `{id}-{version}-wasm32-unknown-unknown.zip`, and test via Agent2API **Plugins → More actions → Install from file**.
 
 ## 7. Protocol Change Log
+
+### After `3.7.3` — `desktop.launch.v1` `presence_file` Storage & Keyring Deletion
+
+- **What changed**:
+  - Extended `wasm.json` `desktop_launch.clients[].resources[].storage` with a new `"kind": "presence_file"` resource type (`{ "kind": "presence_file", "location": { "root", "path" } }`, allowed on both Windows and Linux under the same safe path allowlist, max 4 KiB). `desktop.launch.read` exposes a boolean (`true` if the marker file exists, `false` otherwise); `desktop.launch.prepare` accepts `true` (atomically create an empty marker file) or `false` (remove the marker file), with full encrypted backup and CAS rollback of original presence/bytes.
+  - Extended `"kind": "keyring"` `desktop.launch.prepare` changes to accept `null` in addition to a JSON object, enabling plugins to clear an alternate Windows Credential Manager slot during account switching while preserving encrypted backup and rollback.
+  - Updated `desktop_launch` contract metadata (`storage` now lists `["json_file", "sqlite", "keyring", "presence_file"]`) and paired `agent2api-wasm-antigravity` to clear Antigravity v2.41+ unified login session markers (`~/.gemini/antigravity-unified-session` and `gemini:antigravity-unified`) when switching accounts.
+- **Effective from**: First Agent2API host release after `3.7.3` (paired with updated `agent2api-wasm-antigravity` and built-in Skill `1.0.11`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible (`pack.json` `protocol: 1`, `wasm.json` `abi: 1` unchanged); existing `json_file`, `sqlite`, and object-valued `keyring` declarations continue working with no changes.
+  - **Plugins declaring `"kind": "presence_file"` or passing `null` to `"kind": "keyring"` on an older host (`<= 3.7.3`)**: Rejected at manifest load time (`presence_file` unknown variant) or at credential-plan validation (`keyring` requires object) — upgrade the Agent2API host before installing or updating such plugins.
+
+### After `3.6.11` — Static Outbound Keyword Replacement Rules in `wasm.json` (`sanitize_rules`)
+
+- **What changed**:
+  - Added optional static `sanitize_rules` array in `wasm.json` (no extra `requires` capability needed; up to 32 rules per plugin, `pattern` / `replacement` up to 1024 chars each, same schema as `/api/sanitize` rules).
+  - Rules declared by a plugin are strictly scoped to that plugin's own provider only (applied after global rules if global rules also target this provider; disabled whenever the global Keyword Replacement switch is turned off).
+  - Users can inspect, toggle, edit, delete, or restore defaults per plugin under **Settings → Security → Keyword Replacement**; user edits and deletions are persisted by rule ID and are never overwritten by plugin upgrades or restarts, and are cleaned up automatically on uninstall.
+- **Effective from**: First Agent2API host release after `3.6.11` (built-in Skill `1.0.10`).
+- **Compatibility & migration**:
+  - **Existing plugins**: 100% backward-compatible; `pack.json` (`protocol: 1`) and `wasm.json` (`abi: 1`) remain unchanged and `sanitize_rules` defaults to `[]`.
+  - **Plugins declaring `sanitize_rules` on an older host (`<= 3.6.11`)**: Rejected at manifest load time because `wasm.json` uses strict field validation — upgrade the Agent2API host before installing plugins that declare `sanitize_rules`.
 
 ### After `3.6.8` — Flexible Generic Web Auth Callbacks (`managed_login.custom_loopback_profiles` & `login.callback.v1`)
 

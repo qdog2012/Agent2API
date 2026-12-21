@@ -190,7 +190,7 @@ impl AccountStore {
         }
 
         let group_needs_usage = incoming_groups.as_ref().is_some_and(|groups| groups.iter().any(|group|
-            group.conditions.iter().any(|condition| !matches!(condition.metric, limiter::types::Metric::Tokens | limiter::types::Metric::Requests))));
+            group.conditions.iter().any(|condition| !matches!(condition.metric, limiter::types::Metric::Tokens | limiter::types::Metric::Requests | limiter::types::Metric::TimeWindow))));
         let needs_usage = allowed.contains_key("usageQuery")
             || (limiter_mode.is_some_and(BatchLimiterMode::needs_rules)
                 && (group_needs_usage || incoming_rules.iter().any(|rule| rule.kind == limiter::LimiterKind::Balance)));
@@ -485,6 +485,7 @@ impl AccountStore {
         for (id, provider) in removed_owners {
             self.invalidate_catpaw_sessions(&id, &provider);
         }
+        self.cleanup_deleted_accounts(&targets);
         Ok(json!({ "removed": removed, "failed": failed, "list": snapshot }))
     }
 
@@ -497,6 +498,15 @@ impl AccountStore {
             .filter(|record| record.provider() == provider)
             .map(|record| record.id().to_string())
             .collect();
+        if ids.is_empty() {
+            return Ok(json!({ "removed": [], "failed": [], "list": self.list_visible_accounts() }));
+        }
+        self.batch_remove(&ids)
+    }
+
+    /// 清理缺失插件（未安装或旧版已停用）对应的全部不可用账号（由用户在界面确认后触发）。
+    pub fn remove_missing_plugin_accounts(&self) -> Result<Value, AccountStoreError> {
+        let ids = self.missing_plugin_account_ids();
         if ids.is_empty() {
             return Ok(json!({ "removed": [], "failed": [], "list": self.list_visible_accounts() }));
         }

@@ -224,24 +224,85 @@ pub fn plugin_url(value: &str, id: &str, tag: &str, name: &str) -> bool {
     url.path() == format!("/downloads/plugins/{}/{}/{}", component(id), component(tag), component(name))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InstallerTarget {
+    pub repository: String,
+    pub tag: String,
+    pub name: String,
+    pub cdn_sha256: Option<String>,
+}
+
+fn valid_repo_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn valid_path_component(part: &str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && !part.contains('/') && !part.contains('\\')
+}
+
+pub fn parse_installer_url(value: &str) -> Option<InstallerTarget> {
+    if let Some((tag, name)) = github_server_bundle(value) {
+        return Some(InstallerTarget {
+            repository: super::GITHUB_UPDATE_REPO?.to_string(),
+            tag,
+            name,
+            cdn_sha256: None,
+        });
+    }
+    if !download_url(value) {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    let origin = url.origin().ascii_serialization();
+    let parts = decoded_segments(&url)?;
+    let (owner, repo, tag, name, cdn_sha256) = if origin == CDN_ORIGIN {
+        match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["agent2api", "installers", owner, repo, ptag, hash, pname] if is_sha256_hex(hash) => {
+                (*owner, *repo, *ptag, *pname, Some(hash.to_ascii_lowercase()))
+            }
+            _ => return None,
+        }
+    } else if origin == ORIGIN {
+        match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["downloads", owner, repo, ptag, pname] => (*owner, *repo, *ptag, *pname, None),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if !valid_repo_part(owner) || !valid_repo_part(repo)
+        || !valid_path_component(tag) || !valid_path_component(name)
+    {
+        return None;
+    }
+    // 摘要按仓库、版本和文件名缓存。独立发布仓库只接受自身的 GitHub 地址。
+    let repository = format!("{owner}/{repo}");
+    if super::GITHUB_UPDATE_REPO == Some(repository.as_str()) {
+        return None;
+    }
+    Some(InstallerTarget {
+        repository,
+        tag: tag.to_string(),
+        name: name.to_string(),
+        cdn_sha256,
+    })
+}
+
+pub fn release_tag_api_url(repository: &str, tag: &str) -> String {
+    if super::GITHUB_UPDATE_REPO == Some(repository) && valid_release_tag(tag) {
+        return format!("{}/tags/{tag}", super::app_releases_api(repository));
+    }
+    let encoded_tag: String = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect();
+    format!("{API_BASE}/repos/{repository}/releases/tags/{encoded_tag}")
+}
+
 pub fn installer_url(value: &str, repository: &str, tag: &str, name: &str) -> bool {
-    if super::GITHUB_UPDATE_REPO == Some(repository) {
-        return github_server_bundle(value).is_some_and(|(asset_tag, asset_name)| asset_tag == tag && asset_name == name);
-    }
-    if !download_url(value) || name.is_empty() || name.contains('/') || name.contains('\\') {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(value) else { return false; };
-    if url.origin().ascii_serialization() == CDN_ORIGIN {
-        let Some(parts) = decoded_segments(&url) else { return false; };
-        return matches!(
-            parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
-            ["agent2api", "installers", owner, repo, ptag, hash, pname]
-                if format!("{owner}/{repo}") == repository && *ptag == tag && is_sha256_hex(hash) && *pname == name
-        );
-    }
-    let component = |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
-    url.path() == format!("/downloads/{repository}/{}/{}", component(tag), component(name))
+    parse_installer_url(value).is_some_and(|target| {
+        target.repository == repository && target.tag == tag && target.name == name
+    })
 }
 
 /// 每次跳转均检查资源所属的下载来源。
@@ -404,6 +465,8 @@ mod tests {
         let name = "agent2api-server-linux-amd64.tar.gz";
         let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
         assert!(installer_url(&url, repo, tag, name));
+        assert_eq!(release_tag_api_url(repo, tag), format!("https://api.github.com/repos/{repo}/releases/tags/{tag}"));
+        assert!(parse_installer_url(&format!("https://agent2api.dev/downloads/{repo}/{tag}/{name}")).is_none());
         assert!(!installer_url(&url, repo, "v3.7.1", name));
         assert!(!installer_url(&url, repo, tag, "agent2api-server-linux-arm64.tar.gz"));
         assert!(!installer_url(&url.replace(repo, "other/Agent2API"), repo, tag, name));
@@ -442,5 +505,39 @@ mod tests {
         assert!(!plugin_download_url(
             "https://example.com/downloads/plugins/demo/v1/demo.zip"
         ));
+    }
+
+    #[test]
+    fn parse_installer_url_supports_cdn_and_website_downloads_uniformly() {
+        let hash = "b3992422bdf545d629f9cb43ea943b605f87eb12e0185375de946ec58bf5d26f";
+        let cdn = format!(
+            "https://cdn.agent2api.dev/agent2api/installers/Agent2Builder/agent2api-releases/v3.6.10/{hash}/Agent2API_3.6.10_x64-setup.exe"
+        );
+        let site = "https://agent2api.dev/downloads/Agent2Builder/agent2api-releases/v3.6.10/Agent2API_3.6.10_x64-setup.exe";
+
+        let cdn_target = parse_installer_url(&cdn).expect("cdn url should parse");
+        assert_eq!(cdn_target.repository, "Agent2Builder/agent2api-releases");
+        assert_eq!(cdn_target.tag, "v3.6.10");
+        assert_eq!(cdn_target.name, "Agent2API_3.6.10_x64-setup.exe");
+        assert_eq!(cdn_target.cdn_sha256.as_deref(), Some(hash));
+
+        let site_target = parse_installer_url(site).expect("website download url should parse");
+        assert_eq!(site_target.repository, cdn_target.repository);
+        assert_eq!(site_target.tag, cdn_target.tag);
+        assert_eq!(site_target.name, cdn_target.name);
+        assert_eq!(site_target.cdn_sha256, None);
+
+        assert!(installer_url(
+            "https://agent2api.dev/downloads/Agent2Builder/agent2api-releases/v3.6.10%2Bbuild1/Agent2API_3.6.10_x64-setup.exe",
+            "Agent2Builder/agent2api-releases",
+            "v3.6.10+build1",
+            "Agent2API_3.6.10_x64-setup.exe",
+        ));
+        assert!(parse_installer_url(
+            "https://agent2api.dev/downloads/Agent2Builder/agent2api-releases/v3.6.10/file%2Fevil.exe"
+        ).is_none());
+        assert!(parse_installer_url(
+            "https://agent2api.dev/downloads/Agent2Builder/agent2api-releases/..%2F/file.exe"
+        ).is_none());
     }
 }

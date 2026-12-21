@@ -1,4 +1,5 @@
 mod claude;
+mod claude_desktop;
 mod claude_models;
 mod cline;
 mod codex;
@@ -10,6 +11,7 @@ mod dsh;
 mod dsh_config;
 mod edit;
 mod gemini;
+mod hermes;
 mod kimi;
 mod opencode;
 mod readonly;
@@ -47,6 +49,7 @@ pub fn read(def: &ClientDef, path: &Path, value: &Value) -> Result<Vec<Profile>,
         "zed" => zed::read(value),
         "crush" => crush::read_effective(path, value),
         "dsh" => dsh::read(path, value),
+        "hermes" => hermes::read(path, value),
         "vscode-copilot" => vscode::read(value),
         "qoder" | "cursor-cli" | "antigravity" => readonly::read(def, value),
         _ => Err("没有经过验证的客户端适配器".into()),
@@ -83,6 +86,9 @@ pub fn plan(
     if def.id == "dsh" && super::dsh_paths::is_patch(path) {
         return dsh_config::plan(path, profile, operation);
     }
+    if def.id == "claude-desktop" {
+        return claude_desktop::plan(path, profile, operation);
+    }
     let mut change = Change::load(path.to_path_buf())?;
     let original = files::text(change.before.as_deref())?;
     let mut value = if matches!(def.id, "workbuddy" | "vscode-copilot") && original.trim().is_empty() {
@@ -105,6 +111,7 @@ pub fn plan(
         "zed" => zed::write(&mut value, profile, operation, &mut warnings)?,
         "crush" => extra = crush::write(path, &mut value, profile, operation)?,
         "dsh" => extra = dsh::write(path, &mut value, profile, operation, &mut warnings)?,
+        "hermes" => extra = hermes::write(path, &mut value, profile, operation, &mut warnings)?,
         "vscode-copilot" => {
             resolved_source_id = Some(vscode::write(&mut value, profile)?);
         }
@@ -174,7 +181,7 @@ pub fn equivalent(def: &ClientDef, path: &Path, saved: &Profile, live: &Profile)
     if def.behavior == "single" && saved.model != live.model {
         return false;
     }
-    if matches!(def.id, "zcode" | "opencode" | "kimi-code" | "zed" | "crush" | "dsh" | "vscode-copilot") {
+    if matches!(def.id, "zcode" | "opencode" | "kimi-code" | "zed" | "crush" | "dsh" | "vscode-copilot" | "hermes") {
         let target = if def.id == "vscode-copilot" && saved.native.source_id.is_empty() {
             saved.name.trim().to_string()
         } else {
@@ -234,9 +241,11 @@ pub fn equivalent(def: &ClientDef, path: &Path, saved: &Profile, live: &Profile)
 pub use edit::{preserve_selection, remove_models};
 
 pub fn read_dsh(path: &Path) -> Result<Vec<Profile>, String> { dsh_config::read(path) }
+pub fn read_claude_desktop(path: &Path) -> Result<Vec<Profile>, String> { claude_desktop::read(path) }
 
 pub fn delete_plan(def: &ClientDef, path: &Path, profile: &Profile) -> Result<Plan, String> {
     if def.id == "dsh" && super::dsh_paths::is_patch(path) { return dsh_config::plan(path, profile, "native-delete"); }
+    if def.id == "claude-desktop" { return claude_desktop::delete_plan(path, profile); }
     delete::plan(def, path, profile)
 }
 

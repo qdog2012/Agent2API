@@ -53,7 +53,7 @@ pub fn normalize_at(def: &ClientDef, path: Option<&Path>, profile: &mut Profile)
 pub fn declared_field_list(def: &ClientDef, path: Option<&Path>, protocol: Option<&str>) -> Vec<&'static str> {
     let mut fields = vec!["contextWindow", "maxOutputTokens", "supportsImages"];
     match def.id {
-        "claude-code" => { fields.clear(); }
+        "claude-code" | "claude-desktop" => { fields.clear(); }
         "codex" => { fields.retain(|field| *field != "maxOutputTokens"); fields.push("supportsTools"); }
         "zcode" | "opencode" => { fields.extend(["supportsTools", "supportsVideo"]); if def.id == "opencode" { fields.push("supportsReasoning"); } }
         "kimi-code" => {
@@ -70,6 +70,7 @@ pub fn declared_field_list(def: &ClientDef, path: Option<&Path>, protocol: Optio
         "workbuddy" | "cline" | "vscode-copilot" => fields.extend(["supportsTools", "supportsReasoning"]),
         "zed" => fields.push("supportsTools"),
         "crush" | "dsh" => fields.push("supportsReasoning"),
+        "hermes" => { fields.retain(|field| *field == "contextWindow"); }
         _ => fields.clear(),
     }
     fields

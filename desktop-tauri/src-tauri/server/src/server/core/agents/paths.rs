@@ -53,6 +53,7 @@ pub fn save_override(def: &ClientDef, raw: &str) -> Result<(), String> {
                 .is_some_and(|name| name == "provider_config.json"),
             "crush" => path.file_name().is_some_and(|name| name == "crush.json"),
             "dsh" => super::dsh_paths::validate_path(&path),
+            "hermes" => super::hermes_paths::validate_path(&path),
             "cursor-cli" => path
                 .file_name()
                 .is_some_and(|name| name == "cli-config.json"),
@@ -65,6 +66,7 @@ pub fn save_override(def: &ClientDef, raw: &str) -> Result<(), String> {
             "antigravity" => path.file_name().is_some_and(|name| {
                 name == "config.json" || name == "mcp_config.json" || name == "settings.json"
             }),
+            "claude-desktop" => super::claude_desktop_paths::validate_override_path(&path),
             _ => path.file_name().is_some_and(|name| name == "settings.json"),
         };
         if !valid_name {
@@ -125,12 +127,14 @@ pub fn candidates(def: &ClientDef) -> Vec<PathBuf> {
     let dir = |env: &str, fallback: &str| env_dir(env).unwrap_or_else(|| home.join(fallback));
     match def.id {
         "claude-code" => vec![dir("CLAUDE_CONFIG_DIR", ".claude").join("settings.json")],
+        "claude-desktop" => vec![super::claude_desktop_paths::default_paths().normal_config_path],
         "codex" => vec![dir("CODEX_HOME", ".codex").join("config.toml")],
         "gemini-cli" => vec![env_dir("GEMINI_CLI_HOME")
             .unwrap_or_else(|| home.clone())
             .join(".gemini/settings.json")],
         "zcode" => vec![home.join(".zcode/v2/provider_config.json")],
         "dsh" => vec![dir("DSH_HOME", ".dsh").join("settings.yaml")],
+        "hermes" => vec![super::hermes_paths::default_config_path()],
         "workbuddy" => vec![
             dir("WORKBUDDY_CONFIG_DIR", ".workbuddy").join("models.json"),
             home.join(".codebuddy/models.json"),
@@ -427,6 +431,24 @@ pub fn detect_with_context(
             resource_path: found.resource_path,
         };
     }
+    if def.id == "hermes" {
+        let found = super::hermes_paths::detect(
+            binary.as_deref(),
+            override_path.as_deref().map(Path::new),
+        );
+        let note = preference_error;
+        return Detection {
+            path: found.path,
+            override_path: override_str,
+            detected: found.detected,
+            version: String::new(),
+            unsupported: note.is_some(),
+            note,
+            evidence: found.evidence,
+            config_targets: found.targets,
+            resource_path: None,
+        };
+    }
     let paths = candidates(def);
     let path = override_path
         .as_ref()
@@ -455,6 +477,9 @@ pub fn detect_with_context(
             "发现 VS Code 用户配置: {}",
             path.with_file_name("settings.json").display()
         ));
+    }
+    if def.id == "claude-desktop" {
+        evidence.extend(super::claude_desktop_paths::extra_detection_evidence(&path));
     }
     if def.id == "antigravity" {
         let home = home();
@@ -520,6 +545,7 @@ fn app_path(def: &ClientDef) -> Option<PathBuf> {
     let mut paths = Vec::new();
     if cfg!(target_os = "macos") {
         for name in match def.id {
+            "claude-desktop" => vec!["Claude"],
             "zcode" => vec!["ZCode"],
             "workbuddy" => vec!["WorkBuddy", "CodeBuddy"],
             "codex" => vec!["Codex"],
@@ -540,9 +566,20 @@ fn app_path(def: &ClientDef) -> Option<PathBuf> {
             PathBuf::from("/usr/lib/antigravity/antigravity"),
         ]);
     }
+    if cfg!(target_os = "linux") && def.id == "claude-desktop" {
+        paths.extend([
+            PathBuf::from("/usr/bin/claude-desktop"),
+            PathBuf::from("/opt/Claude/claude-desktop"),
+        ]);
+    }
     if cfg!(windows) {
         if let Some(local) = env_dir("LOCALAPPDATA") {
             for (folder, exe) in match def.id {
+                "claude-desktop" => vec![
+                    ("AnthropicClaude", "claude.exe"),
+                    ("Claude", "Claude.exe"),
+                    ("claude", "Claude.exe"),
+                ],
                 "zcode" => vec![("ZCode", "ZCode.exe")],
                 "workbuddy" => vec![
                     ("WorkBuddy", "WorkBuddy.exe"),

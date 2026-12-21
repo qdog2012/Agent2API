@@ -1,10 +1,12 @@
 import * as React from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import {
-  Alert, Badge, Button, SegmentedControl, StatusDot,
+  Alert, Badge, Button, SegmentedControl, StatusDot, Toggle,
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-  Card, CardContent, Empty,
+  Card, CardContent, Empty, cn,
 } from '@ui'
 import {
   TableFooter,
@@ -15,7 +17,6 @@ import { t } from '../i18n'
 import { readCustomRange, saveCustomRange, validCustomRange } from '../../../ui-shared/date-range'
 import {
   ALL_CLIENTS,
-  UNKNOWN_CLIENT,
   AdvancedFiltersPopover,
   LogDateFilters,
   clientFilterValue,
@@ -24,13 +25,13 @@ import {
   type ProviderOption,
   type SourceOption,
 } from './requests/source-filters'
-import { updateCachedDisplay } from './model-pricing'
+import { updateCachedDisplay, usePricingDisplay, type PricingDisplay } from './model-pricing'
+import { useClientDeviceIdentity, type ClientDeviceIdentity } from './requests/local-direct-device'
 import {
   RequestCell,
   headRow,
   isOk,
   isRunning,
-  providerLabelOf,
   rowIdentity,
   uniqueRowKeys,
   type RequestEntry,
@@ -43,9 +44,7 @@ import {
   CUSTOM_RANGE_KEY,
   DEFAULT_FILTERS,
   DEFAULT_RANGE,
-  EVENT_LABEL,
   FILTER_OPTIONS_TTL_MS,
-  ORIGIN_OPTIONS,
   PAGE_SIZES,
   RANGES,
   RANGE_OPTIONS,
@@ -91,6 +90,11 @@ let entriesValue: RequestEntry[] = []
 let polling = false
 let seq = 0
 let filterOptionsAt = 0
+let filterOptionsPending: Promise<void> | null = null
+
+function hasLabeledAdvancedFilter(filters: Filters): boolean {
+  return Boolean(filters.provider || filters.model || filters.apiKey || filters.client !== ALL_CLIENTS)
+}
 
 type PanelHandle = {
   load(options?: LoadOptions): Promise<void>
@@ -124,19 +128,26 @@ function queryParams(): string {
 
 async function refreshFilterOptions(): Promise<void> {
   if (Date.now() - filterOptionsAt < FILTER_OPTIONS_TTL_MS) return
+  if (filterOptionsPending) return filterOptionsPending
   filterOptionsAt = Date.now()
-  try {
-    const filters = await shared().workbuddyDesktop?.getStatsRequestFilters()
-    const providers: ProviderOption[] = (Array.isArray(filters?.providers) ? filters.providers : [])
-      .map(item => ({ value: String(item?.id || ''), label: t(String(item?.label || item?.id || '')) }))
-      .filter(item => item.value)
-    const models: string[] = (Array.isArray(filters?.models) ? filters.models : [])
-      .map(name => String(name || ''))
-      .filter(Boolean)
-    handle?.setFilterOptions(providers, models, filters?.clients || [], filters?.apiKeys || [])
-  } catch (error) {
-    console.warn('读取请求日志筛选清单失败，筛选项退化为「全部」:', errorMessage(error))
-  }
+  filterOptionsPending = (async () => {
+    try {
+      const filters = await shared().workbuddyDesktop?.getStatsRequestFilters()
+      const providers: ProviderOption[] = (Array.isArray(filters?.providers) ? filters.providers : [])
+        .map(item => ({ value: String(item?.id || ''), label: t(String(item?.label || item?.id || '')) }))
+        .filter(item => item.value)
+      const models: string[] = (Array.isArray(filters?.models) ? filters.models : [])
+        .map(name => String(name || ''))
+        .filter(Boolean)
+      handle?.setFilterOptions(providers, models, filters?.clients || [], filters?.apiKeys || [])
+    } catch (error) {
+      filterOptionsAt = 0
+      console.warn('读取请求日志筛选清单失败，筛选项退化为「全部」:', errorMessage(error))
+    } finally {
+      filterOptionsPending = null
+    }
+  })()
+  return filterOptionsPending
 }
 
 function applyAutoRefresh(task: IntervalTask | null): void {
@@ -168,8 +179,68 @@ function emptyText(data: PanelData): string {
   return t('没有符合筛选条件的请求')
 }
 
+type RequestRowProps = {
+  index: number
+  entry: RequestEntry
+  columns: VisibleColumn[]
+  namesHidden: boolean
+  statusHidden: boolean
+  showErrorInline: boolean
+  selected: boolean
+  driftMs: number
+  pricing: PricingDisplay
+  currentDevice: ClientDeviceIdentity | null
+  measure?: (el: HTMLDivElement | null) => void
+  onRowClick: (event: React.MouseEvent, entry: RequestEntry, index: number) => void
+  onOpenDetail: (entry: RequestEntry, index: number) => void
+}
+
+const RequestRow = React.memo(function RequestRow({
+  index, entry, columns, namesHidden, statusHidden, showErrorInline,
+  selected, driftMs, pricing, currentDevice, measure, onRowClick, onOpenDetail,
+}: RequestRowProps) {
+  const runningRow = isRunning(entry)
+  const failedRow = !runningRow && !isOk(entry)
+  const displayEntry = runningRow && driftMs > 0 && typeof entry.phaseElapsedMs === 'number'
+    ? { ...entry, phaseElapsedMs: entry.phaseElapsedMs + driftMs }
+    : entry
+  const clickable = Boolean(entry.id || entry.hasClientEvidence || entry.clientEvidence || entry.rowId)
+  const openItemDetail = React.useCallback((item: RequestEntry) => onOpenDetail(item, index), [onOpenDetail, index])
+  return (
+    <div
+      ref={measure}
+      data-index={index}
+      className={`req-row-wrap${runningRow ? ' running' : failedRow ? ' failed' : ''}${selected ? ' is-selected' : ''}${clickable ? ' is-clickable' : ''}`}
+      onClick={clickable ? event => onRowClick(event, displayEntry, index) : undefined}
+    >
+      <div className={`req-row${runningRow ? ' running' : failedRow ? ' failed' : ''}`}>
+        {columns.map(column => (
+          <RequestCell
+            key={column.key}
+            entry={displayEntry}
+            column={column}
+            namesHidden={namesHidden}
+            statusHidden={statusHidden}
+            pricing={pricing}
+            currentDevice={currentDevice}
+            onOpenDetail={openItemDetail}
+          />
+        ))}
+      </div>
+      {showErrorInline && !runningRow && entry.error ? (
+        <div className='req-inline-error' title={String(entry.error)}>
+          <span className='req-inline-error-label'>{t('报错')}</span>
+          <span className='req-inline-error-msg'>{String(entry.error)}</span>
+        </div>
+      ) : null}
+    </div>
+  )
+})
+
 function RequestsPage() {
   const namesHidden = React.useSyncExternalStore(subscribeAccounts, () => getAccountsStore().namesHidden)
+  const pricing = usePricingDisplay()
+  const currentDevice = useClientDeviceIdentity()
   const [data, setData] = React.useState<PanelData>(EMPTY_DATA)
   const [filters, setFilters] = React.useState<Filters>(() => readSavedFilters())
   const [range, setRange] = React.useState<string>(() => current.range)
@@ -257,10 +328,10 @@ function RequestsPage() {
         applyOffset(lastOffset)
         return loadPanel({ silent })
       }
-      if (resetPage) pendingScrollRef.current = 0
+      if (resetPage || !silent) pendingScrollRef.current = 0
       setLiveNow(now)
       paint(next, next.entries)
-      if (!silent) void refreshFilterOptions()
+      if (!silent && (filterOptionsAt > 0 || hasLabeledAdvancedFilter(current.filters))) void refreshFilterOptions()
     } catch (error) {
       if (token !== seq) return
       if (!silent) {
@@ -313,7 +384,9 @@ function RequestsPage() {
           || null
       },
     })
-    void loadPanel({ silent: true }).finally(() => { void refreshFilterOptions() })
+    void loadPanel({ silent: true }).finally(() => {
+      if (hasLabeledAdvancedFilter(current.filters)) void refreshFilterOptions()
+    })
     return () => { handle = null }
   }, [loadPanel, applyFilters, applyRange, applyRunningOnly])
 
@@ -361,18 +434,6 @@ function RequestsPage() {
     return () => window.clearInterval(timer)
   }, [hasRunning])
 
-  React.useLayoutEffect(() => {
-    if (afterRedrawRef.current) {
-      afterRedrawRef.current = false
-      shared().wbRequestHover?.afterListRedraw?.()
-    }
-    const top = pendingScrollRef.current
-    if (top === null) return
-    pendingScrollRef.current = null
-    const list = listRef.current
-    if (list) list.scrollTop = top
-  })
-
   function gotoPage(target: number): void {
     const pageCount = Math.max(1, Math.ceil(data.matched / current.size))
     const next = Math.min(Math.max(1, target), pageCount)
@@ -417,26 +478,29 @@ function RequestsPage() {
     void loadPanel({ resetPage: true })
   }
 
-  function openEntryDetail(entry: RequestEntry, index: number): void {
+  const entriesRef = React.useRef(data.entries)
+  entriesRef.current = data.entries
+
+  const openEntryDetail = React.useCallback((entry: RequestEntry, index: number): void => {
     const id = entry.id ? String(entry.id) : ''
     if (!id && !entry.hasClientEvidence && !entry.clientEvidence && !entry.rowId) return
     const key = rowIdentity(entry)
     setActiveRowKey(key)
     void shared().wbRequestDetail?.open?.(id, entry, {
-      entries: data.entries,
+      entries: entriesRef.current,
       index,
       onSelectKey: nextKey => setActiveRowKey(nextKey),
       onClose: () => setActiveRowKey(''),
     })
-  }
+  }, [])
 
-  function onRowClick(event: React.MouseEvent, entry: RequestEntry, index: number): void {
+  const onRowClick = React.useCallback((event: React.MouseEvent, entry: RequestEntry, index: number): void => {
     const target = event.target as HTMLElement | null
     if (target?.closest('button, a, input, [data-req-hover]')) return
     const selection = window.getSelection?.()?.toString()
     if (selection && selection.trim().length > 0) return
     openEntryDetail(entry, index)
-  }
+  }, [openEntryDetail])
 
   const pageCount = Math.max(1, Math.ceil(data.matched / current.size))
   const currentPage = Math.min(pageCount, Math.floor(offset / current.size) + 1)
@@ -458,76 +522,94 @@ function RequestsPage() {
     return [filters.model, ...modelOptions]
   }, [filters.model, modelOptions])
 
-  const activeChips: { key: string; label: string; clear: () => void }[] = []
-  if (filters.origin) {
-    const originName = ORIGIN_OPTIONS.find(item => item.value === filters.origin)?.label || filters.origin
-    activeChips.push({ key: 'origin', label: `${t('通道')}：${originName}`, clear: () => onSelectChange({ origin: '' }) })
-  }
-  if (filters.client !== ALL_CLIENTS) {
-    const clientName = clientOptions.find(item => clientFilterValue(item.value) === filters.client)?.label
-      || (filters.client === UNKNOWN_CLIENT ? t('未记录客户端') : filters.client)
-    activeChips.push({ key: 'client', label: `${t('来源')}：${clientName}`, clear: () => onSelectChange({ client: ALL_CLIENTS }) })
-  }
-  if (filters.clientIp?.trim()) {
-    const ipLabel = filters.clientIp.trim() === '__unknown__' ? t('未记录 IP') : filters.clientIp.trim()
-    activeChips.push({ key: 'clientIp', label: `${t('客户端 IP')}：${ipLabel}`, clear: () => onSelectChange({ clientIp: '' }) })
-  }
-  if (filters.provider) {
-    const providerName = providerOptions.find(item => item.value === filters.provider)?.label || providerLabelOf(filters.provider)
-    activeChips.push({ key: 'provider', label: `${t('提供商')}：${providerName}`, clear: () => onSelectChange({ provider: '' }) })
-  }
-  if (filters.model) {
-    activeChips.push({ key: 'model', label: `${t('模型')}：${filters.model}`, clear: () => onSelectChange({ model: '' }) })
-  }
-  if (filters.apiKey) {
-    const keyName = apiKeyOptions.find(item => item.value === filters.apiKey)?.label || filters.apiKey
-    activeChips.push({ key: 'apiKey', label: `Key：${keyName}`, clear: () => onSelectChange({ apiKey: '' }) })
-  }
-  if (filters.event) {
-    const eventName = EVENT_LABEL[filters.event] || filters.event
-    activeChips.push({ key: 'event', label: `${t('网关处理')}：${eventName}`, clear: () => onSelectChange({ event: '' }) })
-  }
+  const statusActive = !runningOnly && Boolean(filters.status)
+  const streamActive = Boolean(filters.stream)
 
   const showErrorInline = !columns.some(column => column.key === 'error')
   const statusHidden = !columns.some(column => column.key === 'process')
-  const rowKeys = uniqueRowKeys(data.entries)
+  const rowKeys = React.useMemo(() => uniqueRowKeys(data.entries), [data.entries])
   const driftMs = hasRunning && data.loadedAt > 0 ? Math.max(0, liveNow - data.loadedAt) : 0
-  const rows = data.entries.map((entry, index) => {
+  const virtual = data.entries.length > 30
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
+    count: data.entries.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => 48,
+    getItemKey: index => rowKeys[index] ?? index,
+    measureElement: el => el.getBoundingClientRect().height,
+    overscan: 8,
+    scrollPaddingStart: 34,
+    enabled: virtual,
+  })
+
+  React.useLayoutEffect(() => {
+    if (afterRedrawRef.current) {
+      afterRedrawRef.current = false
+      shared().wbRequestHover?.afterListRedraw?.()
+    }
+    const top = pendingScrollRef.current
+    if (top === null) return
+    pendingScrollRef.current = null
+    if (virtual) {
+      virtualizer.scrollToOffset(top)
+      virtualizer.measure()
+    }
+    const list = listRef.current
+    if (list) list.scrollTop = top
+  }, [data.entries, columns, virtual, virtualizer])
+
+  React.useEffect(() => {
+    let frame = 0
+    const onPage = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== 'requests') return
+      if (frame) window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        if (virtual) virtualizer.measure()
+      })
+    }
+    window.addEventListener('wb:page', onPage)
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame)
+      window.removeEventListener('wb:page', onPage)
+    }
+  }, [virtual, virtualizer])
+
+  const renderEntryRow = (index: number, measure?: (el: HTMLDivElement | null) => void) => {
+    const entry = data.entries[index]
     const runningRow = isRunning(entry)
-    const failedRow = !runningRow && !isOk(entry)
-    const displayEntry = runningRow && driftMs > 0 && typeof entry.phaseElapsedMs === 'number'
-      ? { ...entry, phaseElapsedMs: entry.phaseElapsedMs + driftMs }
-      : entry
     const entryIdentity = rowIdentity(entry)
     const selected = Boolean(activeRowKey && entryIdentity && activeRowKey === entryIdentity)
-    const clickable = Boolean(entry.id || entry.hasClientEvidence || entry.clientEvidence || entry.rowId)
     return (
-      <div
+      <RequestRow
         key={rowKeys[index]}
-        className={`req-row-wrap${runningRow ? ' running' : failedRow ? ' failed' : ''}${selected ? ' is-selected' : ''}${clickable ? ' is-clickable' : ''}`}
-        onClick={clickable ? event => onRowClick(event, displayEntry, index) : undefined}
-      >
-        <div className={`req-row${runningRow ? ' running' : failedRow ? ' failed' : ''}`}>
-          {columns.map(column => (
-            <RequestCell
-              key={column.key}
-              entry={displayEntry}
-              column={column}
-              namesHidden={namesHidden}
-              statusHidden={statusHidden}
-              onOpenDetail={item => openEntryDetail(item, index)}
-            />
-          ))}
-        </div>
-        {showErrorInline && !runningRow && entry.error ? (
-          <div className='req-inline-error' title={String(entry.error)}>
-            <span className='req-inline-error-label'>{t('报错')}</span>
-            <span className='req-inline-error-msg'>{String(entry.error)}</span>
-          </div>
-        ) : null}
-      </div>
+        index={index}
+        entry={entry}
+        columns={columns}
+        namesHidden={namesHidden}
+        statusHidden={statusHidden}
+        showErrorInline={showErrorInline}
+        selected={selected}
+        driftMs={runningRow ? driftMs : 0}
+        pricing={pricing}
+        currentDevice={currentDevice}
+        measure={measure}
+        onRowClick={onRowClick}
+        onOpenDetail={openEntryDetail}
+      />
     )
-  })
+  }
+  const rows: React.ReactNode[] = (() => {
+    if (!virtual) return data.entries.map((_, index) => renderEntryRow(index))
+    const vItems = virtualizer.getVirtualItems()
+    if (!vItems.length) return data.entries.slice(0, 30).map((_, index) => renderEntryRow(index))
+    const topPad = Math.max(0, vItems[0].start)
+    const bottomPad = Math.max(0, virtualizer.getTotalSize() - vItems[vItems.length - 1].end)
+    const out: React.ReactNode[] = []
+    if (topPad > 0) out.push(<div key='req-pad-top' aria-hidden='true' style={{ height: topPad, flex: 'none' }} />)
+    for (const vItem of vItems) out.push(renderEntryRow(vItem.index, virtualizer.measureElement))
+    if (bottomPad > 0) out.push(<div key='req-pad-bot' aria-hidden='true' style={{ height: bottomPad, flex: 'none' }} />)
+    return out
+  })()
 
   return (
     <Card render={<section />} className='panel req-panel'>
@@ -548,7 +630,7 @@ function RequestsPage() {
 
           <Select value={filters.status} disabled={runningOnly}
             onValueChange={next => onSelectChange({ status: String(next ?? '') })}>
-            <SelectTrigger id='req-status' className='min-w-[98px]'
+            <SelectTrigger id='req-status' className={cn('min-w-[98px]', statusActive && 'req-filter-active')}
               title={runningOnly ? t('「仅看进行中」开启时，状态固定为进行中') : t('按请求结果筛选')}
               aria-label={t('按请求结果筛选')}>
               <SelectValue>
@@ -564,7 +646,7 @@ function RequestsPage() {
 
           <Select value={filters.stream}
             onValueChange={next => onSelectChange({ stream: String(next ?? '') })}>
-            <SelectTrigger id='req-stream' className='min-w-[96px]'
+            <SelectTrigger id='req-stream' className={cn('min-w-[96px]', streamActive && 'req-filter-active')}
               aria-label={t('按传输方式筛选')}>
               <SelectValue>
                 {STREAM_OPTIONS.find(item => item.value === filters.stream)?.label ?? ALL_STREAM_LABEL}
@@ -584,24 +666,28 @@ function RequestsPage() {
             clients={clientOptions}
             apiKeys={apiKeyOptions}
             onChange={onSelectChange}
+            onOpen={() => { void refreshFilterOptions() }}
             onClearAll={() => onSelectChange({ client: ALL_CLIENTS, clientIp: '', provider: '', model: '', apiKey: '', origin: '', event: '' })}
           />
 
-          <div className='spacer' />
+          <Toggle
+            id='btn-req-running'
+            variant='outline'
+            size='default'
+            pressed={runningOnly}
+            onPressedChange={onRunningOnlyChange}
+            title={t('只显示正在转发中的请求（状态列按阶段显示：连接中 / 等待响应 / 响应中 / 重试中，耗时列显示已用时）')}
+          >
+            {data.running > 0 ? (
+              <StatusDot pulse className={cn('size-[5px]', runningOnly ? 'bg-current' : 'bg-info')} />
+            ) : null}
+            <span>{t('仅看进行中')}</span>
+            {data.running > 0 ? (
+              <span className='req-running-cnt'>{data.running}</span>
+            ) : null}
+          </Toggle>
 
-          {data.running > 0 || runningOnly ? (
-            <button
-              id='btn-req-running'
-              type='button'
-              className={`req-running-pill${runningOnly ? ' is-active' : ''}`}
-              aria-pressed={runningOnly}
-              onClick={() => onRunningOnlyChange(!runningOnly)}
-              title={t('只显示正在转发中的请求（状态列按阶段显示：连接中 / 等待响应 / 响应中 / 重试中，耗时列显示已用时）')}
-            >
-              <StatusDot pulse className='size-[5px] bg-current' />
-              <span>{runningOnly ? t('仅看进行中') : t('{n} 进行中', { n: data.running })}</span>
-            </button>
-          ) : null}
+          <div className='spacer' />
 
           <Badge id='req-badge' variant='outline' data-tone='' className='req-count-badge'>
             {badgeText + liveText}
@@ -612,17 +698,6 @@ function RequestsPage() {
               onClick={() => { void shared().wbRequestClearModal?.open?.() }}>{t('清理')}</Button>
           </div>
         </div>
-
-        {activeChips.length > 0 ? (
-          <div className='req-filter-chips'>
-            {activeChips.map(chip => (
-              <span key={chip.key} className='req-filter-chip'>
-                <span>{chip.label}</span>
-                <button type='button' onClick={chip.clear} aria-label={t('清除筛选')}>×</button>
-              </span>
-            ))}
-          </div>
-        ) : null}
 
         {data.loaded && !data.error && !data.requestLogEnabled ? (
           <Alert variant='warning' className='mb-3 flex flex-wrap items-center justify-between gap-3'>
@@ -678,7 +753,11 @@ function mount(): void {
   if (!section) return
   mounted = true
   section.replaceChildren()
-  createRoot(section).render(<RequestsPage />)
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='RequestsPage'>
+      <RequestsPage />
+    </IslandErrorBoundary>,
+  )
 }
 
 mountOnPage('requests', PAGE_SELECTOR, mount)
