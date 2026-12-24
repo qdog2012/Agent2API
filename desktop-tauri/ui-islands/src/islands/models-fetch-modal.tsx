@@ -10,11 +10,13 @@ import {
   DialogTitle,
   SearchInput,
   SegmentedControl,
+  Switch,
 } from '@ui'
 import { SearchableSelect } from '../../../ui-shared/searchable-select'
 import { t } from '../i18n'
 import { ModelsFetchCleanDialog, ModelsFetchCustomPanel, TrashGlyph, type ManagedModelEntry } from './models-fetch-custom'
 import { ModelsFetchError } from './models-fetch-error'
+import { ModelsFetchManageView } from './models-fetch-manage-view'
 import {
   ACCOUNTLESS_REFRESH,
   accountLabel,
@@ -33,6 +35,7 @@ import {
   type Status,
 } from './models-fetch-shared'
 import { ModelsFetchTable, type RefreshItem, type Row } from './models-fetch-table'
+import type { ManageModel } from './models-custom-source'
 
 /**
  * Agent2API · 「获取模型」弹窗（模型管理页那颗按钮的本体）。
@@ -91,7 +94,7 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
   /**
    * 在途状态（全刷 / 逐行 / 导入 / 清理，四者互斥）：置真期间不许关窗，关掉会让「到底成没成」变成未知。
    */
-  const [busyKind, setBusyKind] = React.useState<'load' | 'import' | 'clean' | 'row' | null>(null)
+  const [busyKind, setBusyKind] = React.useState<'load' | 'import' | 'clean' | 'row' | 'apply' | null>(null)
   /** 逐行取数时**哪一家**在途（`busyKind === 'row'` 时有值）：那一行的按钮转「获取中…」 */
   const [busyRow, setBusyRow] = React.useState('')
   const busy = busyKind !== null
@@ -121,6 +124,36 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
   const [savedSource, setSavedSource] = React.useState<Record<string, string>>(loadSavedSource)
   const [, setSyncTick] = React.useState(0)
   const autoFetchedRef = React.useRef(false)
+  const [autoEnableNewModels, setAutoEnableNewModels] = React.useState(false)
+  const [savingAutoEnable, setSavingAutoEnable] = React.useState(false)
+  const [providerModels, setProviderModels] = React.useState<Record<string, ManageModel[]>>({})
+  const [managingProvider, setManagingProvider] = React.useState<{ id: string; label: string } | null>(null)
+  const [manageKeyword, setManageKeyword] = React.useState('')
+  const [manageFilter, setManageFilter] = React.useState<'all' | 'disabled' | 'enabled'>('all')
+  const [manageDraft, setManageDraft] = React.useState<Record<string, boolean>>({})
+
+  const loadManageSnapshot = React.useCallback(async (): Promise<{
+    autoEnable: boolean
+    byProvider: Record<string, ManageModel[]>
+  } | null> => {
+    if (custom) return null
+    try {
+      const view = await shared().workbuddyDesktop?.getModelManage?.()
+      if (!view) return null
+      const autoEnable = Boolean(view.autoEnableNewModels)
+      const byProvider: Record<string, ManageModel[]> = {}
+      const list = Array.isArray(view.models) ? view.models : []
+      for (const item of list) {
+        if (!item?.provider || !item?.id) continue
+        ;(byProvider[item.provider] ||= []).push(item)
+      }
+      setAutoEnableNewModels(autoEnable)
+      setProviderModels(byProvider)
+      return { autoEnable, byProvider }
+    } catch {
+      return null
+    }
+  }, [custom])
 
   React.useEffect(() => {
     if (custom) return
@@ -134,6 +167,7 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
     }
     const loadPanelTask = shared().wbModelsPanel?.load?.({ force: true })
     if (loadPanelTask) tasks.push(Promise.resolve(loadPanelTask))
+    tasks.push(loadManageSnapshot())
     if (tasks.length) {
       void Promise.allSettled(tasks).then(() => {
         if (alive) setSyncTick(tick => tick + 1)
@@ -335,7 +369,22 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
       // 真刷到新目录时通知调用方 —— 刷新落地只改了后端那份目录，模型管理页自持的 manage 视图
       // （左栏计数 / 行的「来源」列）读的是另一条接口（/api/models/manage），不重拉就停在旧快照。
       // 失败 / 跳过时不通知：清单一个字没变，重拉只会白跑一趟。回调不依赖本弹窗还在。
-      if (Number(result?.refreshed) > 0) onRefreshed?.()
+      const snap = await loadManageSnapshot()
+      if (Number(result?.refreshed) > 0) {
+        onRefreshed?.()
+        if (targetProviders && targetProviders.length === 1) {
+          const pid = targetProviders[0]
+          const models = snap?.byProvider[pid] || []
+          if (models.length > 0) {
+            const matchedRow = pending.find(item => item.id === pid)
+            const hasDisabled = models.some(item => !item.enabled)
+            setManagingProvider({ id: pid, label: String(matchedRow?.label || name || pid) })
+            setManageKeyword('')
+            setManageFilter(!snap?.autoEnable && hasDisabled ? 'disabled' : 'all')
+            setManageDraft({})
+          }
+        }
+      }
     } catch (error) {
       setErrorText(errorMessage(error))
       setStatus('error')
@@ -389,6 +438,7 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
       setResults(prev => mergeResults(prev, [item]))
       setFetched(true)
       setStatus('ready')
+      await loadManageSnapshot()
       if (Number(result?.refreshed) > 0) onRefreshed?.()
     } catch (error) {
       const message = errorMessage(error)
@@ -524,6 +574,102 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
     })
   }
 
+  async function handleToggleAutoEnable(next: boolean) {
+    if (savingAutoEnable || busy) return
+    setSavingAutoEnable(true)
+    setAutoEnableNewModels(next)
+    try {
+      const setter = shared().workbuddyDesktop?.setAutoEnableNewModels
+      if (!setter) throw new Error(t('该功能暂不可用，请刷新后重试'))
+      await setter(next)
+      toast(next ? t('已开启：新发现模型将自动启用') : t('已关闭：新发现模型默认不启用，需手动勾选'))
+    } catch (error) {
+      setAutoEnableNewModels(!next)
+      toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
+    } finally {
+      setSavingAutoEnable(false)
+    }
+  }
+
+  function openManageProvider(row: Row) {
+    if (busy) return
+    const list = providerModels[row.provider] || []
+    const hasDisabled = list.some(item => !item.enabled)
+    setManagingProvider({ id: row.provider, label: row.label })
+    setManageKeyword('')
+    setManageFilter(!autoEnableNewModels && hasDisabled ? 'disabled' : 'all')
+    setManageDraft({})
+    setHint('')
+  }
+
+  function modelCountOf(pid: string): { total: number; enabled: number } {
+    const list = providerModels[pid] || []
+    let enabled = 0
+    for (const item of list) if (item.enabled) enabled += 1
+    return { total: list.length, enabled }
+  }
+
+  const managingList = managingProvider ? (providerModels[managingProvider.id] || []) : []
+  const managingEffective = (item: ManageModel): boolean =>
+    Object.hasOwn(manageDraft, item.id) ? manageDraft[item.id] : item.enabled
+  const managingEnabledCount = managingList.filter(managingEffective).length
+  const managingDisabledCount = managingList.length - managingEnabledCount
+  const managingFiltered = managingList.filter(item => {
+    const eff = managingEffective(item)
+    if (manageFilter === 'enabled' && !eff) return false
+    if (manageFilter === 'disabled' && eff) return false
+    const needle = manageKeyword.trim().toLowerCase()
+    if (!needle) return true
+    return item.id.toLowerCase().includes(needle)
+  })
+  const managingChangeEntries = managingList
+    .filter(item => Object.hasOwn(manageDraft, item.id) && manageDraft[item.id] !== item.enabled)
+    .map(item => ({ id: item.id, enabled: manageDraft[item.id] }))
+
+  function toggleManageModel(item: ManageModel, next: boolean) {
+    setManageDraft(prev => {
+      const out = { ...prev }
+      if (next === item.enabled) delete out[item.id]
+      else out[item.id] = next
+      return out
+    })
+  }
+
+  function batchToggleManagingVisible(next: boolean) {
+    setManageDraft(prev => {
+      const out = { ...prev }
+      for (const item of managingFiltered) {
+        if (next === item.enabled) delete out[item.id]
+        else out[item.id] = next
+      }
+      return out
+    })
+  }
+
+  async function applyManageDraft() {
+    if (!managingProvider || busy || !managingChangeEntries.length) return
+    setBusyKind('apply')
+    setHint('')
+    try {
+      const batch = shared().workbuddyDesktop?.setModelStatesBatch
+      if (!batch) throw new Error(t('批量保存接口不可用，请刷新后重试'))
+      await batch({
+        provider: managingProvider.id,
+        items: managingChangeEntries,
+      })
+      await loadManageSnapshot()
+      setManageDraft({})
+      onRefreshed?.()
+      toast(t('已应用 {n} 项模型启停更改', { n: managingChangeEntries.length }))
+    } catch (error) {
+      const message = errorMessage(error)
+      setHint(message)
+      toast(t('保存失败：{message}', { message }), 'err')
+    } finally {
+      setBusyKind(null)
+    }
+  }
+
   /* ─── 结构 ───────────────────────────────── */
 
   return (
@@ -566,6 +712,33 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
                 onPick={togglePicked}
                 onRequestClean={setCleanTargets}
               />
+            ) : managingProvider ? (
+              <ModelsFetchManageView
+                providerLabel={managingProvider.label}
+                models={managingList}
+                filteredModels={managingFiltered}
+                enabledCount={managingEnabledCount}
+                disabledCount={managingDisabledCount}
+                draft={manageDraft}
+                filter={manageFilter}
+                keyword={manageKeyword}
+                autoEnableNewModels={autoEnableNewModels}
+                savingAutoEnable={savingAutoEnable}
+                busy={busy}
+                fetchingRow={busyKind === 'row' && busyRow === managingProvider.id}
+                effectiveEnabled={managingEffective}
+                onBack={() => { setManagingProvider(null); setManageDraft({}); setHint('') }}
+                onToggleAutoEnable={next => { void handleToggleAutoEnable(next) }}
+                onRefetch={() => {
+                  const targetRow = rows.find(r => r.provider === managingProvider.id)
+                    || { provider: managingProvider.id, label: managingProvider.label }
+                  void loadRow(targetRow)
+                }}
+                onFilterChange={setManageFilter}
+                onKeywordChange={setManageKeyword}
+                onBatchToggle={batchToggleManagingVisible}
+                onToggleModel={toggleManageModel}
+              />
             ) : (
               <>
                 <div className='flex shrink-0 flex-wrap items-center gap-2.5'>
@@ -583,11 +756,23 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
                     className='shrink-0'
                   />
                   <SearchInput
-                    className='w-[200px] flex-none'
+                    className='w-[180px] flex-none'
                     placeholder={t('搜索提供商…')}
                     value={keyword}
                     onValueChange={setKeyword}
                   />
+                  <label
+                    className='flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted-foreground'
+                    title={t('开启后，刷新目录新发现的模型会自动启用；关闭时新模型默认停用，需手动勾选启用。')}
+                  >
+                    <span>{t('新模型自动启用')}</span>
+                    <Switch
+                      checked={autoEnableNewModels}
+                      disabled={savingAutoEnable || busy}
+                      onCheckedChange={next => { void handleToggleAutoEnable(Boolean(next)) }}
+                      aria-label={t('新模型自动启用')}
+                    />
+                  </label>
                   <div className='mr-auto' />
                   {unfetchedRows.length > 0 && unfetchedRows.length < rows.length && (
                     <Button
@@ -609,7 +794,10 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
                 </div>
                 <ModelsFetchTable status={status} rows={filteredRows}
                   keyword={keyword} busy={busy} busyRow={busyRow}
-                  onFetchRow={row => { void loadRow(row) }} sourceCell={sourceCell} formatTime={formatTime}
+                  onFetchRow={row => { void loadRow(row) }}
+                  onManageRow={openManageProvider}
+                  modelCountOf={modelCountOf}
+                  sourceCell={sourceCell} formatTime={formatTime}
                   refreshedAt={refreshedAtOf} />
               </>
             )}
@@ -630,12 +818,19 @@ function ModelsFetchModal({ options, onClose }: { options: OpenOptions; onClose:
             </Button>
             {failed ? (
               <Button variant='default' disabled={busy} onClick={() => { void load() }}>{t('重试')}</Button>
-            ) : custom && (
+            ) : custom ? (
               <Button variant='default' disabled={!picked.size || busy} onClick={() => { void importPicked() }}>
                 {busyKind === 'import' ? t('导入中…')
                   : picked.size ? t('导入选中的 {n} 个模型', { n: picked.size }) : t('导入')}
               </Button>
-            )}
+            ) : managingProvider ? (
+              <Button variant='default' disabled={!managingChangeEntries.length || busy} onClick={() => { void applyManageDraft() }}>
+                {busyKind === 'apply' ? t('保存中…')
+                  : managingChangeEntries.length
+                    ? t('应用更改 ({n})', { n: managingChangeEntries.length })
+                    : t('应用更改')}
+              </Button>
+            ) : null}
           </DialogFooter>
         </DialogContent>
       </Dialog>

@@ -189,6 +189,7 @@ fn no_usage_retry(code: Option<&str>) -> bool {
     recovery::requires_action(code)
         || is_verification_required(code)
         || is_usage_notice_code(code)
+        || crate::server::core::credential_maintenance::is_refresh_unconfirmed_code(code)
         || code.is_some_and(|code| {
             matches!(
                 code,
@@ -198,7 +199,6 @@ fn no_usage_retry(code: Option<&str>) -> bool {
                     | "plugin_busy"
                     | "antigravity_service_restricted"
                     | "accio_auth"
-                    | "accio_refresh_unconfirmed"
             ) || code.starts_with("cline_refresh_")
         })
 }
@@ -295,7 +295,9 @@ async fn query_usage_inner(
                     "余额查询已通过登录鉴权（仅账号验证或资格受限）",
                 );
             }
-            if error.code.as_deref() == Some("accio_refresh_unconfirmed") {
+            if crate::server::core::credential_maintenance::is_refresh_unconfirmed_code(
+                error.code.as_deref(),
+            ) {
                 crate::server::core::credential_maintenance::note_refresh_failure(
                     store,
                     id,
@@ -483,6 +485,22 @@ pub async fn query_all(store: &AccountStore, id: Option<&str>) -> Result<Value, 
         .filter_map(|account| run::start(store, account, false, true)).map(jobs::wait).collect();
     let results = futures::future::join_all(queries).await;
     Ok(json!({ "results": results, "skipped": skipped }))
+}
+
+/// 强制启动一次单账号实时额度刷新并等待完成（供预热后核验倒计时状态使用）。
+pub async fn refresh_account_now(store: &AccountStore, id: &str) -> Result<Value, TargetError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(TargetError { message: "账号不存在".to_string(), status_code: 404 });
+    }
+    let (targets, _) = resolve_batch_targets(store, None, Some(trimmed))?;
+    let Some(account) = targets.first() else {
+        return Err(TargetError { message: "账号不存在".to_string(), status_code: 404 });
+    };
+    let Some(job) = run::start(store, account, true, true) else {
+        return Err(TargetError { message: "余额查询未能启动，请检查账号与数据库状态".to_string(), status_code: 503 });
+    };
+    Ok(jobs::wait(job).await)
 }
 
 // ─── Token 限制器的自动禁用钩子 ──────────────────────────────
@@ -883,6 +901,10 @@ mod tests {
         assert!(!error_proves_auth_alive(&unauth));
         assert!(no_usage_retry(Some("accio_auth")));
         assert!(no_usage_retry(Some("accio_refresh_unconfirmed")));
+        assert!(no_usage_retry(Some("refresh_outcome_uncertain")));
+        assert!(no_usage_retry(Some("refresh_result_unconfirmed")));
+        assert!(no_usage_retry(Some("qoder_refresh_unconfirmed")));
+        assert!(no_usage_retry(Some("raccoon_refresh_unconfirmed")));
         assert!(!no_usage_retry(Some("accio_quota")));
     }
 }

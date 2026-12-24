@@ -1523,3 +1523,136 @@ fn usage_summary_embeds_default_top_client_detail_and_bounded_source_detail_filt
     assert!(by_key["clientDetail"].is_null());
     assert_eq!(by_key["apiKeyDetail"]["filterValue"], "env");
 }
+
+#[test]
+fn successful_request_preserves_service_tier_in_list_and_detail() {
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+
+    let mut ok = entry("tier-200", now);
+    ok.status = 200;
+    ok.route = serde_json::json!({
+        "strategy": "order",
+        "picked": "a1",
+        "ordered": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}, {"id": "a4"}],
+        "serviceTier": {
+            "requested": "priority",
+            "outbound": "priority",
+            "response": "priority",
+            "adaptation": "passthrough"
+        },
+        "configSnapshot": {
+            "groupId": "grp-1",
+            "members": [{"id": "m1"}, {"id": "m2"}]
+        }
+    });
+    stats.record(ok);
+
+    let mut failed = entry("tier-400", now + 1);
+    failed.status = 400;
+    failed.error = Some("bad request".into());
+    failed.route = serde_json::json!({
+        "strategy": "order",
+        "picked": "a1",
+        "ordered": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}, {"id": "a4"}],
+        "serviceTier": {
+            "requested": "priority",
+            "outbound": "priority"
+        }
+    });
+    stats.record(failed);
+
+    let page = stats.query_requests(&RequestQuery::default());
+    let items = page["entries"].as_array().expect("items array");
+    let ok_row = items.iter().find(|item| item["id"] == "tier-200").expect("200 row");
+    assert_eq!(ok_row["requestedServiceTier"], "priority");
+    assert_eq!(ok_row["outboundServiceTier"], "priority");
+    assert_eq!(ok_row["responseServiceTier"], "priority");
+    assert_eq!(ok_row["serviceTierAdaptation"], "passthrough");
+    assert_eq!(ok_row["effectiveServiceTier"], "priority");
+
+    let failed_row = items.iter().find(|item| item["id"] == "tier-400").expect("400 row");
+    assert_eq!(failed_row["requestedServiceTier"], "priority");
+    assert_eq!(failed_row["outboundServiceTier"], "priority");
+    assert_eq!(failed_row["effectiveServiceTier"], "priority");
+
+    let ok_detail = stats
+        .request_detail(None, Some("tier-200"), None)
+        .expect("200 detail");
+    assert_eq!(ok_detail["requestedServiceTier"], "priority");
+    assert_eq!(ok_detail["outboundServiceTier"], "priority");
+    assert_eq!(ok_detail["responseServiceTier"], "priority");
+    assert_eq!(ok_detail["serviceTierAdaptation"], "passthrough");
+    assert_eq!(ok_detail["effectiveServiceTier"], "priority");
+    assert_eq!(ok_detail["route"]["compact"], true);
+    assert_eq!(ok_detail["route"]["ordered"].as_array().unwrap().len(), 3);
+    assert!(ok_detail["route"]["configSnapshot"].get("members").is_none());
+    assert_eq!(ok_detail["route"]["serviceTier"]["outbound"], "priority");
+
+    let failed_detail = stats
+        .request_detail(None, Some("tier-400"), None)
+        .expect("400 detail");
+    assert!(failed_detail["route"].get("compact").is_none());
+    assert_eq!(failed_detail["route"]["ordered"].as_array().unwrap().len(), 4);
+    assert_eq!(failed_detail["route"]["serviceTier"]["outbound"], "priority");
+}
+
+#[test]
+fn reprice_narrow_columns_preserve_service_tier_and_vision_compatibility_combinations() {
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+
+    let mut both = entry("reprice-both", now);
+    both.status = 200;
+    both.route = serde_json::json!({
+        "serviceTier": { "requested": "priority", "outbound": "priority", "response": "priority" },
+        "visionCompatibility": { "mode": "assist_call" }
+    });
+    stats.record(both);
+
+    let mut tier_only = entry("reprice-tier", now + 1);
+    tier_only.status = 200;
+    tier_only.route = serde_json::json!({
+        "serviceTier": { "requested": "priority", "outbound": "priority" }
+    });
+    stats.record(tier_only);
+
+    let mut vision_only = entry("reprice-vision", now + 2);
+    vision_only.status = 200;
+    vision_only.route = serde_json::json!({
+        "visionCompatibility": { "mode": "assist_call" }
+    });
+    stats.record(vision_only);
+
+    let mut neither = entry("reprice-none", now + 3);
+    neither.status = 200;
+    neither.route = serde_json::json!({ "strategy": "order" });
+    stats.record(neither);
+
+    let rows = stats
+        .db
+        .as_ref()
+        .unwrap()
+        .with(|conn| super::sql::select_between_with_row_id(conn, now - 1000, now + 1000, false))
+        .expect("db handle should be available")
+        .expect("narrow reprice query should succeed");
+    let find = |id: &str| {
+        rows.iter()
+            .find(|(_, item)| item.id == id)
+            .map(|(_, item)| item.route.clone())
+            .expect(id)
+    };
+    let r_both = find("reprice-both");
+    assert_eq!(r_both["serviceTier"]["outbound"], "priority");
+    assert_eq!(r_both["visionCompatibility"]["mode"], "assist_call");
+
+    let r_tier = find("reprice-tier");
+    assert_eq!(r_tier["serviceTier"]["outbound"], "priority");
+    assert!(r_tier.get("visionCompatibility").is_none());
+
+    let r_vision = find("reprice-vision");
+    assert_eq!(r_vision["visionCompatibility"]["mode"], "assist_call");
+    assert!(r_vision.get("serviceTier").is_none());
+
+    assert!(find("reprice-none").is_null());
+}

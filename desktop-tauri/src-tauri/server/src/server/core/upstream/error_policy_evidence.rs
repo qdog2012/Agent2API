@@ -85,11 +85,135 @@ pub(super) fn kind(
     if matches!(code, "content_policy_violation" | "content_filter" | "content_blocked" | "content_policy_rejected"
         | "workbuddy_content_blocked" | "prohibited_content" | "refusal" | "safety" | "runtime_sdk_content") { return ErrorKind::Content; }
     if matches!(status, 400 | 413 | 422) || matches!(code, "context_length_exceeded" | "payload_too_large" | "invalid_request_error"
-        | "invalid_request" | "invalid_prompt" | "context_window_exceeded" | "model_context_window_exceeded") { return ErrorKind::BadRequest; }
+        | "invalid_request" | "invalid_prompt" | "context_window_exceeded" | "model_context_window_exceeded"
+        | "request_too_large" | "prompt_too_long" | "input_too_long") { return ErrorKind::BadRequest; }
     if status == 429 || matches!(class, UpstreamErrorClass::QuotaLimited { .. }) { return ErrorKind::RateLimit; }
     if matches!(status, 408 | 500 | 502 | 503 | 504) { return ErrorKind::Transient; }
     if status == 401 { return ErrorKind::Auth; }
     ErrorKind::Unknown
+}
+
+/// 识别上游返回的上下文窗口/输入长度超限错误（用于事后解绑粘滞并顺延切换更大上下文提供商，且不惩罚原渠道）。
+pub(super) fn is_context_length_exceeded(
+    status: u16,
+    codes: &[String],
+    body: &Value,
+    class: &UpstreamErrorClass,
+) -> bool {
+    if status == 413 {
+        return true;
+    }
+    if codes.iter().any(|cand| {
+        matches!(
+            cand.to_ascii_lowercase().as_str(),
+            "context_length_exceeded"
+                | "context_window_exceeded"
+                | "model_context_window_exceeded"
+                | "payload_too_large"
+                | "request_too_large"
+                | "prompt_too_long"
+                | "input_too_long"
+        )
+    }) {
+        return true;
+    }
+    if !matches!(status, 400 | 413 | 422) {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for candidate in [
+        body.get("message").and_then(Value::as_str),
+        body.pointer("/error/message").and_then(Value::as_str),
+        body.pointer("/detail/message").and_then(Value::as_str),
+    ] {
+        if let Some(text) = candidate.map(str::trim).filter(|text| !text.is_empty()) {
+            parts.push(text);
+        }
+    }
+    let class_message = match class {
+        UpstreamErrorClass::QuotaLimited { message, .. }
+        | UpstreamErrorClass::ContentBlocked { message, .. }
+        | UpstreamErrorClass::Fatal { message, .. }
+        | UpstreamErrorClass::TokenExpired { message } => message.trim(),
+    };
+    if !class_message.is_empty() && !parts.contains(&class_message) {
+        parts.push(class_message);
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let lower: String = parts.join(" ").chars().take(4096).collect::<String>().to_lowercase();
+    let has_specific_phrase = [
+        "maximum context length",
+        "context length exceeded",
+        "context_length_exceeded",
+        "context window exceeded",
+        "context_window_exceeded",
+        "exceeds the model's maximum context",
+        "exceeds maximum context",
+        "exceed context limit",
+        "exceeds context limit",
+        "exceeds the context window",
+        "exceeds the maximum number of tokens",
+        "input token count",
+        "payload size exceeds",
+        "range of input length",
+        "input text may be too long",
+        "prompt is too long",
+        "input is too long",
+        "input length and max_tokens exceed",
+        "maximum prompt length",
+        "上下文长度超",
+        "超出上下文",
+        "超过上下文",
+        "上下文超限",
+        "上下文过长",
+        "超过最大上下文",
+        "超出最大上下文",
+        "超过最大输入",
+        "超出最大输入",
+        "输入长度超",
+        "输入过长",
+        "提示词过长",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    if has_specific_phrase {
+        return true;
+    }
+    let has_rate_or_quota_word = [
+        "rate limit",
+        "ratelimit",
+        "too many requests",
+        "per minute",
+        "per day",
+        "daily",
+        "monthly",
+        "tpm",
+        "quota",
+        "限流",
+        "过于频繁",
+        "频率",
+        "每分钟",
+        "每日",
+        "每月",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    if !has_rate_or_quota_word
+        && ["too many tokens", "token limit exceeded"]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
+    let has_max_tokens_exceeded_code = codes
+        .iter()
+        .any(|cand| cand.eq_ignore_ascii_case("max_tokens_exceeded"));
+    has_max_tokens_exceeded_code
+        && ["context", "prompt", "input", "上下文", "输入"]
+            .iter()
+            .any(|word| lower.contains(word))
 }
 
 /// 识别「429 外壳嵌套 402」或正文明确指出的余额/积分不足信号。
@@ -587,5 +711,156 @@ mod tests {
         assert_eq!(decision.scope, CooldownScope::Model);
         assert!(!decision.retries(), "account_model_unavailable must not burn retries");
         assert!(decision.switches(), "account_model_unavailable should switch account in normal routing");
+    }
+
+    #[test]
+    fn context_length_exceeded_switches_provider_without_penalizing_origin() {
+        use crate::server::config::error_policy::{CooldownMode, ErrorAction};
+        let snapshot = ErrorPolicySnapshot::default();
+        let cases = [
+            (
+                400,
+                json!({ "error": { "code": "context_length_exceeded", "message": "This model's maximum context length is 272000 tokens." } }),
+                "This model's maximum context length is 272000 tokens.",
+            ),
+            (
+                413,
+                json!({ "message": "Request Entity Too Large" }),
+                "Request Entity Too Large",
+            ),
+            (
+                400,
+                json!({ "error": { "code": "invalid_request_error", "message": "prompt is too long: 300000 tokens > 200000 maximum" } }),
+                "prompt is too long: 300000 tokens > 200000 maximum",
+            ),
+            (
+                400,
+                json!({ "message": "请求输入超过最大上下文长度限制" }),
+                "请求输入超过最大上下文长度限制",
+            ),
+        ];
+        for (status, body, msg) in cases {
+            let class = UpstreamErrorClass::Fatal {
+                status,
+                message: msg.into(),
+                upstream_code: None,
+            };
+            let decision = decide_with_declared(
+                &snapshot,
+                &DeclaredErrorPolicy::default(),
+                "provider-small",
+                "deepseek-v4-flash",
+                &class,
+                status,
+                &body,
+                false,
+                false,
+            );
+            assert!(decision.context_length_exceeded, "expected context_length_exceeded for {msg}");
+            assert_eq!(decision.kind, ErrorKind::BadRequest);
+            assert_eq!(decision.action, ErrorAction::SwitchProvider);
+            assert!(decision.switches(), "context_length_exceeded must switch provider");
+            assert!(decision.skips_provider(), "context_length_exceeded must skip failed provider");
+            assert!(!decision.deprioritizes(), "context_length_exceeded must not deprioritize small-window provider");
+            assert!(!decision.cooldown(), "context_length_exceeded must not cool down small-window provider");
+            assert_eq!(decision.rule.cooldown, CooldownMode::None);
+        }
+    }
+
+    #[test]
+    fn context_length_exceeded_does_not_trigger_for_ordinary_bad_request_or_local_error() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let ordinary = UpstreamErrorClass::Fatal {
+            status: 400,
+            message: "invalid parameter: temperature must be between 0 and 2".into(),
+            upstream_code: None,
+        };
+        let ordinary_body = json!({ "error": { "code": "invalid_request_error", "message": "invalid parameter: temperature must be between 0 and 2" } });
+        let decision = decide_with_declared(
+            &snapshot,
+            &DeclaredErrorPolicy::default(),
+            "provider-a",
+            "deepseek-v4-flash",
+            &ordinary,
+            400,
+            &ordinary_body,
+            false,
+            false,
+        );
+        assert!(!decision.context_length_exceeded);
+
+        let local_ctx = UpstreamErrorClass::Fatal {
+            status: 413,
+            message: "plugin_request_too_large".into(),
+            upstream_code: None,
+        };
+        let local_body = json!({ "code": "plugin_request_too_large", "message": "plugin_request_too_large" });
+        let local_decision = decide_with_declared(
+            &snapshot,
+            &DeclaredErrorPolicy::default(),
+            "provider-a",
+            "deepseek-v4-flash",
+            &local_ctx,
+            413,
+            &local_body,
+            true,
+            false,
+        );
+        assert!(!local_decision.context_length_exceeded);
+        assert!(local_decision.hard_stop);
+    }
+
+    #[test]
+    fn context_length_exceeded_filters_rate_limit_phrases_and_accepts_new_upstream_phrases() {
+        let snapshot = ErrorPolicySnapshot::default();
+        for (msg, code) in [
+            ("Daily token limit exceeded", "invalid_request_error"),
+            ("Too many tokens per minute (TPM)", "invalid_request_error"),
+            ("max_tokens exceeds model output limit", "max_tokens_exceeded"),
+        ] {
+            let class = UpstreamErrorClass::Fatal {
+                status: 400,
+                message: msg.into(),
+                upstream_code: None,
+            };
+            let body = json!({ "error": { "code": code, "message": msg } });
+            let decision = decide_with_declared(
+                &snapshot,
+                &DeclaredErrorPolicy::default(),
+                "provider-a",
+                "model-a",
+                &class,
+                400,
+                &body,
+                false,
+                false,
+            );
+            assert!(!decision.context_length_exceeded, "should not misclassify: {msg}");
+        }
+
+        for msg in [
+            "The input token count exceeds the maximum number of tokens allowed",
+            "输入过长，请缩短内容",
+            "Range of input length should be [1, 131072]",
+        ] {
+            let class = UpstreamErrorClass::Fatal {
+                status: 400,
+                message: msg.into(),
+                upstream_code: None,
+            };
+            let body = json!({ "error": { "code": "invalid_request_error", "message": msg } });
+            let decision = decide_with_declared(
+                &snapshot,
+                &DeclaredErrorPolicy::default(),
+                "provider-a",
+                "model-a",
+                &class,
+                400,
+                &body,
+                false,
+                false,
+            );
+            assert!(decision.context_length_exceeded, "should recognize: {msg}");
+        }
     }
 }

@@ -36,6 +36,7 @@
 // 「Agent」页：本机 AI 客户端配置接管（列表 / 保存 / 写入 / 预览 / 还原 / 导入）
 pub mod agents;
 pub mod advertisements;
+pub mod vouchers;
 pub mod docs;
 pub mod agent_resources;
 pub(crate) mod capacity_admission;
@@ -61,6 +62,7 @@ pub mod assistant_images;
 // 本机接入的管理面，以及对外运行时端点（Skill / MCP / REST）。上游配置与
 // 编排在 `core::tool_services`，见那两个文件模块头
 pub mod tools;
+pub mod tts;
 pub mod tools_custom;
 pub mod tool_runtime;
 pub mod tool_image_admin;
@@ -109,6 +111,7 @@ pub mod growth_schedule;
 // 网关面（`/v1/*`）跨域访问开关：`GET/PUT /api/cors`（与 `/api/sanitize`
 // 同形的单开关端点，见该文件模块头）
 pub mod cors;
+pub mod quota;
 // 自定义提供商的管理接口（新建时顺带创建首个账号；存储与账号接入见
 // `core::custom_providers` 与 `core::account_store::custom_accounts`）
 pub mod custom_providers;

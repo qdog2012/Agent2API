@@ -2078,6 +2078,8 @@ pub fn shim_js() -> &'static str {
     getTitleRoutes: function () { return call('GET', '/api/models/title-routes'); },
     saveTitleRoutes: function (payload) { return call('PUT', '/api/models/title-routes', payload); },
     setModelState: function (payload) { return call('POST', '/api/models/state', payload); },
+    setModelStatesBatch: function (payload) { return call('POST', '/api/models/state/batch', payload); },
+    setAutoEnableNewModels: function (enabled) { return call('POST', '/api/models/auto-enable', { autoEnableNewModels: Boolean(enabled) }); },
     // 第 4 / 第 5 个参数（思考等级 / 映射开关）都按「有没有传」决定是否进请求体：
     // 后端按「请求体里有没有这个键」区分三态，undefined 的键不会进 JSON
     addModelMapping: function (alias, target, provider, reasoning, enabled, create, ownedBy) {
@@ -2465,6 +2467,8 @@ pub fn shim_js() -> &'static str {
     checkUpdate: function () { return invokeShell('check_update'); },
     getUpdateStatus: function () { return call('GET', '/api/update/status'); },
     getAdvertisements: function () { return call('GET', '/api/advertisements'); },
+    getActiveVoucher: function () { return call('GET', '/api/vouchers/active'); },
+    claimVoucher: function (campaignId) { return call('POST', '/api/vouchers/claim', { campaignId: campaignId || '' }); },
     // 设置页「版本信息」：与桌面 bridge 的同名方法成对存在（两边必须一起加，
     // 少一边时那一半形态会报「桥接方法缺失」）。网页端没有壳侧的
     // package_info / WebView 版本，这里补的是**浏览器**那份：
@@ -2564,6 +2568,12 @@ pub fn shim_js() -> &'static str {
     getCors: function () { return call('GET', '/api/cors'); },
     saveCors: function (enabled) {
       return call('PUT', '/api/cors', { corsEnabled: enabled === true });
+    },
+
+    // ── 额度快照只读接口（GET /v1/quota，默认关）──
+    getQuotaApi: function () { return call('GET', '/api/quota'); },
+    saveQuotaApi: function (enabled) {
+      return call('PUT', '/api/quota', { quotaApiEnabled: enabled === true });
     },
 
     // ── 系统提示词与内容拦截降级 ──
@@ -2728,6 +2738,23 @@ pub fn shim_js() -> &'static str {
         newPassword: String(newPassword || ''),
       });
     },
+    changePanelUsername: function (currentPassword, newUsername) {
+      return call('POST', '/api/panel/change-username', {
+        currentPassword: String(currentPassword || ''),
+        newUsername: String(newUsername || ''),
+      });
+    },
+    getIpBlacklist: function () { return call('GET', '/api/panel/ip-blacklist'); },
+    saveIpBlacklistSettings: function (payload) {
+      return call('PUT', '/api/panel/ip-blacklist/settings', payload || {});
+    },
+    banIpAddress: function (payload) {
+      return call('POST', '/api/panel/ip-blacklist/ban', payload || {});
+    },
+    unbanIpAddress: function (ip) {
+      return call('POST', '/api/panel/ip-blacklist/unban', { ip: String(ip || '') });
+    },
+    clearIpBlacklist: function () { return call('POST', '/api/panel/ip-blacklist/clear', {}); },
 
     // ── models.dev 模型元数据（能力位与逐模型思考档位）──
     // 与上面几个开关同形：GET 读（开关 + 索引状态）、PUT 写开关；
@@ -2776,6 +2803,9 @@ pub fn shim_js() -> &'static str {
     // ── 余额自动查询调度策略 ──
     getUsageSchedule: function () { return call('GET', '/api/usage-schedule'); },
     saveUsageSchedule: function (patch) { return call('PUT', '/api/usage-schedule', patch); },
+    // ── Claude Code Auto mode 服务器端安全检查（safeguards）──
+    getSafeguards: function () { return call('GET', '/api/safeguards'); },
+    saveSafeguards: function (patch) { return call('PUT', '/api/safeguards', patch); },
     // ── 验证码令牌池（ZCode 活动套餐通道的补货节奏）──
     getCaptchaPool: function () { return call('GET', '/api/zcode/captcha-pool'); },
     saveCaptchaPool: function (patch) { return call('PUT', '/api/zcode/captcha-pool', patch); },

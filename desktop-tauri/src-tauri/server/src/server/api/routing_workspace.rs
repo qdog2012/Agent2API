@@ -6,7 +6,6 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::server::{config, errors, ServerState};
 use crate::server::core::{providers, routing, routing_scope};
@@ -44,9 +43,7 @@ fn workspace_response(state: &ServerState, model: Option<String>, requested_rev:
         .and_then(|map| map.get_mut("sorting"))
         .and_then(Value::as_object_mut)
         .and_then(|sorting| sorting.remove("updatedAt"));
-    let bytes = serde_json::to_vec(&value).unwrap_or_default();
-    let digest = Sha256::digest(&bytes);
-    let snapshot_rev = format!("{digest:x}");
+    let snapshot_rev = crate::server::http::sha256_json_hex(b"", &value);
     if requested_rev.is_some_and(|rev| rev == snapshot_rev) {
         return json!({
             "unchanged": true,
@@ -424,7 +421,13 @@ fn resolve_sticky_candidates(
         .collect();
     let cooldown_keys = routing::CooldownKeys::new(&entry.model);
 
-    if let Some(group) = config::routing_profiles().group_for_model(&entry.model).cloned() {
+    let directed = crate::server::core::providers::catalog::split_provider_prefixed_model(&entry.model).is_some();
+    let matched_group = if directed {
+        config::routing_profiles().group_for_exact_model(&entry.model).cloned()
+    } else {
+        config::routing_profiles().group_for_model(&entry.model).cloned()
+    };
+    if let Some(group) = matched_group {
         if !key_scope::allows_routing_group(scope.as_ref(), &group.id, &group.model) {
             return StickyCandidatesResult {
                 api_key_id: entry.api_key_id.clone(),

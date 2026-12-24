@@ -99,16 +99,15 @@ const STORE_KEY = 'agent2api-accounts-col-widths'
  * 默认列宽（px）：与 page-accounts-table.css 的 `.cell-*` 一一对应。
  *
  * 改这里**必须**同时改 CSS 与那份文件头的列宽预算说明 —— 三处是同一组数字。
- * 预算：九个固定列合计 1241px（勾选 47 / 顺序 84 / 代理 186 / 连接数 56 / 状态 80 /
- * 限流 148 / 有效期 132 / 余额 308 / 操作 200）。
+ * 预算：九个固定列合计 1217px（勾选 47 / 顺序 84 / 代理 186 / 连接数 56 / 状态 80 /
+ * 限流 148 / 有效期 132 / 余额 308 / 操作 176）。
  * 有效期 132 是双凭证（仅 CodeArts）同排放「Refresh Token · 317 天后」的最小宽度；
  * 单凭证的家只占一行，多出来的空间由居中排布吸收，不会显得空。
  * 顺序列 84 是「拖动把手（20）+ 组内序号（如 #12，约 30）+ 间隔」的宽度：它替代了
  * 原先 132px 的优先级列（数字输入 + 两枚箭头），窄了 48px；
  * 代理列 186 是「节点名 :端口」的常见形态 + 选择器自带的约 41px 固定开销；
  * 余额列 308 供模型组或三个额度窗口并排显示；用户拖窄后改为纵向，不隐藏窗口；
- * 操作列 200 是四颗按钮并排的最坏情况（「已签到 / 余额 / 设置 / ⋯」），
- * 改按钮文案或增删按钮时重算一遍。
+ * 操作列 176 贴合常见四颗按钮并排（「切号 / 余额 / 设置 / ⋯」），拖动时再按实际按钮宽度动态兜底。
  *
  * **账号列不在这张表里** —— 它是唯一的弹性列，理由见 FLEX_COLUMNS。
  */
@@ -122,7 +121,7 @@ const DEFAULTS: Record<string, number> = {
   expiry: 132,
   usage: 308,
   dailyburn: 112,
-  actions: 200,
+  actions: 176,
 }
 
 /**
@@ -153,8 +152,22 @@ const FLEX_COLUMNS = new Set(['account'])
  */
 const FLEX_MIN_WIDTH = 300
 
-/** 拖动的下限：再窄就该点不准里面的控件了 */
+/** 拖动的通用下限：再窄就该点不准里面的控件了 */
 const MIN_WIDTH = 56
+
+/**
+ * 特定列的独立最小宽度：
+ *   · 操作列（actions）固定停靠在右侧，保底 104px（2-3 颗按钮的紧凑宽），拖动时会再按当前行
+ *     实际渲染按钮总宽动态兜底（measuredActionsMinWidth），既允许用户拖紧贴按钮、又不会截断或盖住相邻列。
+ */
+const COLUMN_MIN_WIDTHS: Record<string, number> = {
+  pick: DEFAULTS.pick,
+  actions: 104,
+}
+
+export function columnMinWidth(key: string): number {
+  return COLUMN_MIN_WIDTHS[key] ?? MIN_WIDTH
+}
 
 /** 有宽度概念的列全集（定宽列的默认值 + 弹性列）：存盘回读的合法性校验按它认列 */
 const KNOWN_COLUMNS = new Set([...Object.keys(DEFAULTS), ...FLEX_COLUMNS])
@@ -162,13 +175,27 @@ const KNOWN_COLUMNS = new Set([...Object.keys(DEFAULTS), ...FLEX_COLUMNS])
 /** 用户改过的列宽（只有与默认不同的列才会有值），启动时从 localStorage 恢复 */
 const overrides: Record<string, number> = (() => {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORE_KEY) || '{}') as Record<string, unknown>
+    const rawText = localStorage.getItem(STORE_KEY)
+    const raw = JSON.parse(rawText || '{}') as Record<string, unknown>
     const clean: Record<string, number> = {}
+    let dirty = false
     for (const [key, value] of Object.entries(raw || {})) {
       const width = Number(value)
       // 按「列存在与否」认列，不是按「有没有默认值」—— 弹性列没有默认值，但它可以有
-      // 用户拖出来的覆盖（用真值判断会把账号列拖过的宽度在下次启动时悄悄丢掉）
-      if (KNOWN_COLUMNS.has(key) && Number.isFinite(width) && width >= MIN_WIDTH) clean[key] = Math.round(width)
+      // 用户拖出来的覆盖（用真值判断会把账号列拖过的宽度在下次启动时悄悄丢掉）。
+      // 同时按列最小宽度兜底，自动修复旧版本地缓存里被拖窄的「操作」列并写回本地存储。
+      if (KNOWN_COLUMNS.has(key) && Number.isFinite(width) && width >= MIN_WIDTH) {
+        const rounded = Math.round(width)
+        const clamped = Math.max(columnMinWidth(key), rounded)
+        if (clamped !== rounded) dirty = true
+        if (FLEX_COLUMNS.has(key) || clamped !== DEFAULTS[key]) clean[key] = clamped
+        else dirty = true
+      } else {
+        dirty = true
+      }
+    }
+    if (dirty && rawText !== null) {
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(clean)) } catch { /* 忽略受限存储 */ }
     }
     return clean
   } catch {
@@ -193,6 +220,42 @@ export function columnWidths(): Record<string, number> {
   return { ...DEFAULTS, ...overrides }
 }
 
+/** 最近一次被用户拖动的列 key：用于在所有列都定宽且合计窄于容器时避开该列分配富余宽度，避免拖窄后立刻回弹 */
+let lastDraggedKey = ''
+
+function pickFillerKey(visibleKeys: readonly string[], avoidKey = lastDraggedKey): string {
+  if (!visibleKeys.length) return ''
+  // 优先由内容宽列（「余额」→「账号」）吸收富余宽度，绝不把富余空白塞进固定操作列导致按钮左侧出现大块留白
+  if (visibleKeys.includes('usage') && avoidKey !== 'usage') return 'usage'
+  if (visibleKeys.includes('account') && avoidKey !== 'account') return 'account'
+  for (let i = visibleKeys.length - 1; i >= 0; i--) {
+    const key = visibleKeys[i]
+    if (key !== 'actions' && key !== 'pick' && key !== avoidKey) return key
+  }
+  for (let i = visibleKeys.length - 1; i >= 0; i--) {
+    const key = visibleKeys[i]
+    if (key !== 'actions' && key !== 'pick') return key
+  }
+  return visibleKeys[visibleKeys.length - 1]
+}
+
+/**
+ * 结合容器宽度计算最终落到 `<col>` 上的像素宽：
+ *   · 仍有未覆盖的弹性列（默认状态）：保持 `account` 不写宽度，由浏览器自动吃满剩余空间；
+ *   · 所有可见列都已定宽且合计小于滚动容器宽度时：把富余宽度交给内容列（「余额」优先，
+ *     正在拖窄「余额」时交给「账号」），既铺满容器右侧边缘，又不把空白塞进「操作」列。
+ */
+export function resolvedColumnWidths(visibleKeys: readonly string[], containerWidth = 0): Record<string, number> {
+  const widths = columnWidths()
+  if (hasActiveFlexColumn(visibleKeys) || !visibleKeys.length || containerWidth <= 0) return widths
+  const min = tableMinWidth(visibleKeys)
+  const extra = Math.round(containerWidth) - min
+  if (extra <= 0) return widths
+  const fillerKey = pickFillerKey(visibleKeys)
+  widths[fillerKey] = (widths[fillerKey] ?? MIN_WIDTH) + extra
+  return widths
+}
+
 /**
  * 表格的宽度下限：`∑可见列宽 + 弹性列的下限`（已隐藏的列已从 DOM 摘掉，不计入）。
  *
@@ -208,6 +271,10 @@ export function columnWidths(): Record<string, number> {
  * 「账号页那条 1400px 的限宽已经比表格的下限还窄」（1193 + 300 + 滚动槽 11 = 1504 > 1400，
  * 所以那条限宽下面横滚条必然常驻）。
  */
+export function hasActiveFlexColumn(visibleKeys: readonly string[]): boolean {
+  return visibleKeys.some(key => FLEX_COLUMNS.has(key) && !overrides[key])
+}
+
 export function tableMinWidth(visibleKeys: readonly string[]): number {
   let total = 0
   for (const key of visibleKeys) {
@@ -226,24 +293,113 @@ export function tableMinWidth(visibleKeys: readonly string[]): number {
 }
 
 /**
- * 第 index 个表头格对应的「列 key + 它的 `<col>`」。
- *
- * 列设置能藏列、能换顺序，所以**不能**只按位置认列：位置只是拿表头格用的，真正的
- * 身份是 `data-col`（表头 th 与 colgroup 的 col 上同名），拿到 key 之后再按 key 找
- * 那个 `<col>` —— 两处口径一致，用户拖过顺序之后也不会把宽度写到别的列上。
+ * 表格布局尺寸：
+ *   · 仍有未覆盖的弹性列（默认状态）：保留 CSS 的 `width: 100%`，只写 `minWidth`，
+ *     由弹性列吸收容器剩余空间并在不足时横向滚动；
+ *   · 所有可见列均为定宽（例如拖动了唯一的弹性「账号」列，或隐藏了它）：
+ *     写入 `max(minWidth, containerWidth)`，配合 resolvedColumnWidths 把富余空间给到末列，
+ *     既避免 `width: 100%` 按比例放大全部列导致拖动不跟手，也绝不会比容器窄而露出右侧空白。
  */
-function columnAt(table: Element | null, index: number): { key: string; col: Element } | null {
-  const header = table?.querySelector(`thead th:nth-child(${index + 1})`)
-  const key = header?.getAttribute('data-col') || header?.className.match(/cell-([a-z]+)/)?.[1]
+export type TableLayoutStyle = {
+  minWidth: string
+  width?: string
+  '--acct-viewport-w'?: string
+}
+
+export function tableLayoutStyle(visibleKeys: readonly string[], containerWidth = 0): TableLayoutStyle {
+  const min = tableMinWidth(visibleKeys)
+  const viewport = Math.round(containerWidth || 0)
+  const cssVars: Pick<TableLayoutStyle, '--acct-viewport-w'> = viewport > 0 ? { '--acct-viewport-w': `${viewport}px` } : {}
+  if (hasActiveFlexColumn(visibleKeys)) return { minWidth: `${min}px`, ...cssVars }
+  const target = Math.max(min, viewport)
+  return { minWidth: `${target}px`, width: `${target}px`, ...cssVars }
+}
+
+function visibleKeysOf(table: Element | null): string[] {
+  if (!table) return []
+  const cols = [...table.querySelectorAll('colgroup col[data-col]')]
+    .map(col => col.getAttribute('data-col') || '')
+    .filter(Boolean)
+  if (cols.length) return cols
+  return [...table.querySelectorAll('thead th[data-col]')]
+    .map(th => th.getAttribute('data-col') || '')
+    .filter(Boolean)
+}
+
+/** 测量已渲染行里「操作」列按钮组真实所需最小宽度：逐颗累加子按钮实测宽 + 间距 + 内边距，
+ *  避免用撑满整格的 `.acct-actions.scrollWidth` 把当前格宽错当成最小下限、导致用户完全拖不窄。 */
+function measuredActionsMinWidth(table: Element | null): number {
+  const floor = columnMinWidth('actions')
+  if (!table) return floor
+  let maxNeeded = floor
+  const cells = table.querySelectorAll('tbody td.cell-actions')
+  const limit = Math.min(cells.length, 30)
+  for (let i = 0; i < limit; i++) {
+    const td = cells[i] as HTMLElement
+    const actions = td.querySelector('.acct-actions') as HTMLElement | null
+    if (!actions) continue
+    const children = [...actions.children] as HTMLElement[]
+    if (!children.length) continue
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(td) : null
+    const actionsStyle = typeof getComputedStyle === 'function' ? getComputedStyle(actions) : null
+    const gap = actionsStyle ? (parseFloat(actionsStyle.columnGap || actionsStyle.gap) || 4) : 4
+    let buttonsWidth = 0
+    for (const child of children) {
+      buttonsWidth += Math.max(child.getBoundingClientRect().width, child.scrollWidth)
+    }
+    const contentWidth = buttonsWidth > 0
+      ? buttonsWidth + Math.max(0, children.length - 1) * gap
+      : 0
+    if (contentWidth <= 0) continue
+    const pad = style
+      ? (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+      : 16
+    maxNeeded = Math.max(maxNeeded, Math.ceil(contentWidth + pad + 2))
+  }
+  return maxNeeded
+}
+
+/** 拖动、双击还原与容器尺寸变化时同步刷新各 `<col>` 及表格的 minWidth / width */
+export function syncTableLayout(table: Element | null): void {
+  if (!table) return
+  const keys = visibleKeysOf(table)
+  if (!keys.length) return
+  const containerWidth = table.parentElement?.clientWidth || 0
+  const widths = resolvedColumnWidths(keys, containerWidth)
+  for (const key of keys) {
+    const col = table.querySelector(`colgroup col[data-col="${CSS.escape(key)}"]`) as HTMLElement | null
+    if (!col) continue
+    if (widths[key]) col.style.width = `${widths[key]}px`
+    else col.style.removeProperty('width')
+  }
+  const layout = tableLayoutStyle(keys, containerWidth)
+  const el = table as HTMLElement
+  el.style.minWidth = layout.minWidth || ''
+  if (layout.width) el.style.width = layout.width
+  else el.style.removeProperty('width')
+  if (containerWidth > 0) el.style.setProperty('--acct-viewport-w', `${Math.round(containerWidth)}px`)
+  else el.style.removeProperty('--acct-viewport-w')
+}
+
+/**
+ * 按表头单元格定位「列 key + 它的 `<col>`」。
+ *
+ * 列设置能藏列、能换顺序，所以直接读表头上的 `data-col`（与 `<col>` 同名）再查 `<col>`，
+ * 避免依赖列索引。
+ */
+function columnOfHeader(table: Element | null, th: Element | null): { key: string; col: Element } | null {
+  if (!table || !th) return null
+  const key = th.getAttribute('data-col') || th.className.match(/cell-([a-z]+)/)?.[1]
   if (!key) return null
-  const col = table?.querySelector(`colgroup col[data-col="${CSS.escape(key)}"]`)
-    || table?.querySelectorAll('colgroup col')[index]
+  const index = th.parentElement ? [...th.parentElement.children].indexOf(th) : -1
+  const col = table.querySelector(`colgroup col[data-col="${CSS.escape(key)}"]`)
+    || (index >= 0 ? table.querySelectorAll('colgroup col')[index] : null)
   return col ? { key, col } : null
 }
 
 /** 把一次宽度落进 `<col>`（拖动中实时调用的就是它） */
-function applyWidth(col: Element, key: string, px: number): void {
-  const width = Math.max(MIN_WIDTH, Math.round(px))
+function applyWidth(col: Element, key: string, px: number, minFloor = columnMinWidth(key)): void {
+  const width = Math.max(minFloor, Math.round(px))
   ;(col as HTMLElement).style.width = width + 'px'
   // 定宽列拖回默认值就不必存盘；弹性列没有「默认宽度」可比 —— 只要拖过就存下来
   // （它由此从「吃剩余」变成定宽，双击把手再还原回弹性）
@@ -264,7 +420,16 @@ let repaint = (): void => {}
 export function bindColumnGrips(host: HTMLElement | null, onChange: () => void): void {
   repaint = onChange
   if (!host) return
-  let dragging: { col: Element; key: string; startX: number; startWidth: number; grip: Element; pointerId: number } | null = null
+  let dragging: {
+    col: Element
+    key: string
+    table: Element | null
+    startX: number
+    startWidth: number
+    minFloor: number
+    grip: Element
+    pointerId: number
+  } | null = null
 
   host.addEventListener('pointerdown', event => {
     if (event.button !== 0) return
@@ -274,15 +439,19 @@ export function bindColumnGrips(host: HTMLElement | null, onChange: () => void):
     event.stopPropagation()
     const th = grip.closest('th')
     const table = th?.closest('table') || null
-    const index = th?.parentElement ? [...th.parentElement.children].indexOf(th) : -1
-    const column = columnAt(table, index)
-    if (!column) return
+    const column = columnOfHeader(table, th)
+    if (!column || !th) return
     const startX = event.clientX
-    const startWidth = column.col.getBoundingClientRect().width
+    // 优先量表头单元格宽度（WebKit/macOS 下 <col>.getBoundingClientRect().width 可能为 0），
+    // 单测只 mock 了 <col> 时再回退到 <col>。
+    const thWidth = th.getBoundingClientRect().width
+    const startWidth = thWidth > 0 ? thWidth : column.col.getBoundingClientRect().width
+    const minFloor = column.key === 'actions' ? measuredActionsMinWidth(table) : columnMinWidth(column.key)
+    lastDraggedKey = column.key
     grip.classList.add('active')
     document.body.classList.add('col-resizing')
     try { (grip as Element & { setPointerCapture(id: number): void }).setPointerCapture(event.pointerId) } catch { /* 退回全局监听 */ }
-    dragging = { ...column, startX, startWidth, grip, pointerId: event.pointerId }
+    dragging = { ...column, table, startX, startWidth, minFloor, grip, pointerId: event.pointerId }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
     window.addEventListener('pointercancel', up)
@@ -291,7 +460,9 @@ export function bindColumnGrips(host: HTMLElement | null, onChange: () => void):
     function move(moveEvent: PointerEvent): void {
       if (!dragging) return
       if (moveEvent.buttons === 0) { up(); return }
-      applyWidth(dragging.col, dragging.key, dragging.startWidth + moveEvent.clientX - dragging.startX)
+      const rawPx = dragging.startWidth + moveEvent.clientX - dragging.startX
+      applyWidth(dragging.col, dragging.key, rawPx, dragging.minFloor)
+      syncTableLayout(dragging.table)
     }
 
     function up(): void {
@@ -315,10 +486,11 @@ export function bindColumnGrips(host: HTMLElement | null, onChange: () => void):
     if (!grip) return
     const th = grip.closest('th')
     const table = th?.closest('table') || null
-    const index = th?.parentElement ? [...th.parentElement.children].indexOf(th) : -1
-    const column = columnAt(table, index)
+    const column = columnOfHeader(table, th)
     if (!column) return
+    if (lastDraggedKey === column.key) lastDraggedKey = ''
     delete overrides[column.key]
+    syncTableLayout(table)
     persist()
     repaint()
   })

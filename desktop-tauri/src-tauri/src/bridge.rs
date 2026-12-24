@@ -235,6 +235,7 @@ const BRIDGE_JS: &str = r#"
     saveAssistantImage: id => invoke('save_assistant_image', { id: String(id || '') }),
     saveToolImage: id => invoke('save_tool_image', { id: String(id || '') }),
     saveModelTestImage: id => invoke('save_model_test_image', { id: String(id || '') }),
+    saveBase64File: (filename, contentBase64) => invoke('save_base64_file', { filename: String(filename || ''), contentBase64: String(contentBase64 || '') }),
 
     // ── 会话 ──
     getState: query => call('GET', '/api/session' + toQuery({
@@ -403,6 +404,8 @@ const BRIDGE_JS: &str = r#"
     getTitleRoutes: () => call('GET', '/api/models/title-routes'),
     saveTitleRoutes: payload => call('PUT', '/api/models/title-routes', payload),
     setModelState: payload => call('POST', '/api/models/state', payload),
+    setModelStatesBatch: payload => call('POST', '/api/models/state/batch', payload),
+    setAutoEnableNewModels: enabled => call('POST', '/api/models/auto-enable', { autoEnableNewModels: Boolean(enabled) }),
     addModelMapping: (alias, target, provider, reasoning, enabled, create, ownedBy) => call('POST', '/api/models/mappings', {
       alias, target, provider,
       ...(reasoning === undefined ? {} : { reasoning }),
@@ -627,6 +630,7 @@ const BRIDGE_JS: &str = r#"
     pickAgentConfigFile: defaultPath => invoke('pick_agent_config_file', { defaultPath: defaultPath == null ? null : String(defaultPath) }),
     pickDesktopClient: defaultPath => invoke('pick_desktop_client', { defaultPath: defaultPath == null ? null : String(defaultPath) }),
     pickBunExecutable: defaultPath => invoke('pick_bun_executable', { defaultPath: defaultPath == null ? null : String(defaultPath) }),
+    readLocalDesktopCredentials: provider => invoke('read_local_desktop_credentials', { provider: String(provider || '') }),
 
     // ── 积分 / 签到 ──
     getUsage: () => call('GET', '/api/usage'),
@@ -871,6 +875,8 @@ const BRIDGE_JS: &str = r#"
     // 最近一次「检查更新」的结果（定时任务写入；app.js 轮询它亮侧栏徽标）
     getUpdateStatus: () => call('GET', '/api/update/status'),
     getAdvertisements: () => call('GET', '/api/advertisements'),
+    getActiveVoucher: () => call('GET', '/api/vouchers/active'),
+    claimVoucher: (campaignId) => call('POST', '/api/vouchers/claim', { campaignId: campaignId || '' }),
     // 「软件更新」的出网线路：null = 直连。更新面板「检查更新」左侧的下拉读写
     // （检查与下载安装包都走它，后端出口候选的第一优先级）
     getUpdateProxy: () => call('GET', '/api/update/proxy'),
@@ -972,6 +978,10 @@ const BRIDGE_JS: &str = r#"
     getCors: () => call('GET', '/api/cors'),
     saveCors: enabled => call('PUT', '/api/cors', { corsEnabled: enabled === true }),
 
+    // ── 额度快照只读接口（GET /v1/quota，默认关）──
+    getQuotaApi: () => call('GET', '/api/quota'),
+    saveQuotaApi: enabled => call('PUT', '/api/quota', { quotaApiEnabled: enabled === true }),
+
     // ── 机器人校验（两端各一个开关）与面板账户（设置页「账户」分类）──
     // 与 web_shim.rs 的同名方法逐字同形。此前这组只存在于网页桥：桌面端
     // 读不到 `getCaptchaSetting`，设置页那张开关一直是置灰的（这也是它后来
@@ -994,6 +1004,17 @@ const BRIDGE_JS: &str = r#"
         oldPassword: String(oldPassword || ''),
         newPassword: String(newPassword || ''),
       }),
+    changePanelUsername: (currentPassword, newUsername) =>
+      call('POST', '/api/panel/change-username', {
+        currentPassword: String(currentPassword || ''),
+        newUsername: String(newUsername || ''),
+      }),
+    getIpBlacklist: () => call('GET', '/api/panel/ip-blacklist'),
+    saveIpBlacklistSettings: payload =>
+      call('PUT', '/api/panel/ip-blacklist/settings', payload || {}),
+    banIpAddress: payload => call('POST', '/api/panel/ip-blacklist/ban', payload || {}),
+    unbanIpAddress: ip => call('POST', '/api/panel/ip-blacklist/unban', { ip: String(ip || '') }),
+    clearIpBlacklist: () => call('POST', '/api/panel/ip-blacklist/clear', {}),
 
     // ── models.dev 模型元数据（能力位与逐模型思考档位）──
     // 与 web_shim.rs 的同名方法逐字同形（桌面壳走 Tauri IPC，网页端走同源
@@ -1146,6 +1167,10 @@ const BRIDGE_JS: &str = r#"
     // 逐字同形（漏一侧 = 设置页那一格读不到值）。
     getImageCompress: () => call('GET', '/api/image-compress'),
     saveImageCompress: patch => call('PUT', '/api/image-compress', patch),
+
+    // ── Claude Code Auto mode 服务器端安全检查（设置页「网关 → Claude Code 自动模式安全检查」）──
+    getSafeguards: () => call('GET', '/api/safeguards'),
+    saveSafeguards: patch => call('PUT', '/api/safeguards', patch),
 
     // ── 余额自动查询调度策略（设置页「网关 → 余额自动查询调度」与账号页快捷弹窗）──
     getUsageSchedule: () => call('GET', '/api/usage-schedule'),

@@ -88,8 +88,8 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     id: 'account-admin',
     category: 'account',
     title: t('管理员账号'),
-    summary: t('查看管理员用户名、修改登录密码，或查看忘记密码后的重置说明'),
-    keywords: '管理员 账号 用户名 修改密码 改密码 忘记密码 重置管理员 admin password reset',
+    summary: t('查看或修改管理员账号名、修改登录密码，或查看忘记密码后的重置说明'),
+    keywords: '管理员 账号 用户名 修改账号 修改用户名 改名 修改密码 改密码 忘记密码 重置管理员 admin username rename password reset',
     selector: '#account-username',
     heading: t('管理员账号'),
   },
@@ -110,6 +110,15 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     summary: t('配置桌面端与网页端登录注册的人机验证（ALTCHA 本地验证 / Cloudflare Turnstile）'),
     keywords: '验证码 人机验证 机器人 防爆破 altcha turnstile cloudflare captcha',
     heading: t('机器人校验'),
+  },
+  {
+    id: 'account-ip-blacklist',
+    category: 'account',
+    title: t('IP 黑名单与防爆破'),
+    summary: t('连续登录失败自动封禁来源 IP（支持递增封禁、拦截范围与手动封禁/解封）'),
+    keywords: 'ip 黑名单 防爆破 封禁 解封 防火墙 fail2ban brute force blacklist ban unban',
+    selector: '#ip-blacklist-section',
+    heading: t('IP 黑名单与防爆破'),
   },
   {
     id: 'account-oauth',
@@ -338,6 +347,15 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     heading: t('网页工具调用'),
   },
   {
+    id: 'gateway-safeguards',
+    category: 'gateway',
+    title: t('Claude Code 自动模式安全检查'),
+    summary: t('为 Claude Code Auto mode 开启服务器端安全检查并指定审核模型与超时'),
+    keywords: 'claude code auto mode safeguards safeguard_results 自动模式 安全检查 分类器 审核模型 协议错误 classifier',
+    selector: '#settings-safeguards-enabled',
+    heading: t('Claude Code 自动模式安全检查'),
+  },
+  {
     id: 'gateway-role-compat',
     category: 'gateway',
     title: t('开发者角色兼容'),
@@ -428,6 +446,15 @@ export const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
     keywords: '跨域 cors 浏览器 跨来源 origin header',
     selector: '#settings-cors',
     heading: t('网关跨域访问（CORS）'),
+  },
+  {
+    id: 'security-quota-api',
+    category: 'security',
+    title: t('额度快照只读接口'),
+    summary: t('允许持有有效网关 API Key 的外部客户端只读查询本地缓存的提供商剩余额度（GET /v1/quota）'),
+    keywords: '额度 快照 配额 quota /v1/quota 只读 余额',
+    selector: '#settings-quota-api',
+    heading: t('额度快照只读接口'),
   },
 
   // ── 数据 ──

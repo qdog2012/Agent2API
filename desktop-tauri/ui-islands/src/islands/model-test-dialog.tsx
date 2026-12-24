@@ -42,7 +42,7 @@ import {
 } from './models-panel-state'
 import { t } from '../i18n'
 import { ModelApiKeyField } from '../../../ui-shared/model-api-key-field'
-import { modelApiKeyAllows } from '../../../ui-shared/model-api-key'
+import { modelApiKeyAllowsTest } from '../../../ui-shared/model-api-key'
 import { useModelApiKeys } from '../../../ui-shared/use-model-api-keys'
 import { useRememberedModelApiKey } from '../../../ui-shared/model-api-key-memory'
 import { gatewayBase } from './assistant-state'
@@ -131,10 +131,16 @@ function bridge(): WindowBridge {
 /* ─── 常量 ─────────────────────────────────── */
 
 export const DEFAULT_PROMPT = '你好'
+const DEFAULT_TTS_PROMPT = '你好，这是一次语音合成连通性测试。'
 const MAX_PROMPT_CHARS = 4000
 export const DEFAULT_TIMEOUT_SECS = 180
+export const DEFAULT_FINGERPRINT_TIMEOUT_SECS = 360
 export const MIN_TIMEOUT_SECS = 10
 export const MAX_TIMEOUT_SECS = 600
+
+export function defaultTestTimeoutSecs(mode: ModelTestMode): number {
+  return mode === 'fingerprint' ? DEFAULT_FINGERPRINT_TIMEOUT_SECS : DEFAULT_TIMEOUT_SECS
+}
 const REF_UNSET = '__unset__'
 
 export type FingerprintRefOption = {
@@ -214,6 +220,7 @@ const FALLBACK_PROTOCOLS: Array<{ value: string; label: string }> = [
   { value: 'responses', label: 'OpenAI - Responses' },
   { value: 'anthropic', label: 'Anthropic - Messages' },
   { value: 'gemini', label: 'Google - Gemini' },
+  { value: 'tts', label: '语音合成 (/audio/speech)' },
   { value: 'embeddings', label: 'OpenAI - Embeddings' },
   { value: 'rerank', label: 'Rerank (/rerank)' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
@@ -354,7 +361,12 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     || model.effectiveProtocol === 'decisions'
     || model.effectiveProtocol === 'systemone'
   ))
-  const isNonChat = isImage || isEmbedding || isRerank || isDecision
+  const isTts = Boolean(model && (
+    model.kind === 'speech'
+    || model.effectiveProtocol === 'tts'
+    || model.effectiveProtocol === 'gemini_tts'
+  ))
+  const isNonChat = isImage || isEmbedding || isRerank || isDecision || isTts
   const defaultProtocol = isImage
     ? (imageCaps.supportsGen ? 'images_generations' : 'images_edits')
     : isEmbedding
@@ -363,13 +375,17 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
         ? 'rerank'
         : isDecision
           ? (model?.effectiveProtocol === 'systemone' ? 'systemone' : 'decisions')
-          : 'chat_completions'
+          : isTts
+            ? 'tts'
+            : 'chat_completions'
   const defaultPromptFor = (proto: string): string => (
     proto === 'images_generations'
       ? DEFAULT_IMAGE_GENERATE_PROMPT
       : proto === 'images_edits'
         ? DEFAULT_IMAGE_EDIT_PROMPT
-        : DEFAULT_PROMPT
+        : proto === 'tts'
+          ? DEFAULT_TTS_PROMPT
+          : DEFAULT_PROMPT
   )
 
   const usable = usableAccounts(provider)
@@ -417,6 +433,8 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   const reasoningTouchedRef = React.useRef(false)
   const defaultReasoningForRef = React.useRef(defaultReasoningFor)
   defaultReasoningForRef.current = defaultReasoningFor
+  const [timeoutInput, setTimeoutInput] = React.useState(() => String(defaultTestTimeoutSecs(mode)))
+  const timeoutTouchedRef = React.useRef(false)
 
   React.useEffect(() => {
     const nextMode: ModelTestMode = !isNonChat && target.initialMode === 'fingerprint' ? 'fingerprint' : 'connectivity'
@@ -427,6 +445,8 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     setRefImages([])
     reasoningTouchedRef.current = false
     setReasoning(defaultReasoningForRef.current(nextMode))
+    timeoutTouchedRef.current = false
+    setTimeoutInput(String(defaultTestTimeoutSecs(nextMode)))
   }, [target.provider, target.id, target.initialMode, defaultProtocol, isNonChat])
 
   React.useEffect(() => {
@@ -439,6 +459,9 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     if (!reasoningTouchedRef.current) {
       setReasoning(defaultReasoningFor(next))
     }
+    if (!timeoutTouchedRef.current) {
+      setTimeoutInput(String(defaultTestTimeoutSecs(next)))
+    }
   }
 
   function handleProtocolChange(next: string): void {
@@ -449,7 +472,6 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
     }
   }
   const [stream, setStream] = React.useState(true)
-  const [timeoutInput, setTimeoutInput] = React.useState(String(DEFAULT_TIMEOUT_SECS))
   const keyState = useModelApiKeys(async () => {
     const load = bridge().workbuddyDesktop?.getModelApiKeys
     if (!load) throw new Error(t('当前环境不支持读取 API Key'))
@@ -457,7 +479,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
   })
   const { value: apiKeyId, ready: keySelectionReady, select: setApiKeyId } = useRememberedModelApiKey('model-test', gatewayBase)
   const selectedKey = keyState.keys.find(key => key.id === apiKeyId)
-  const keyAllowed = Boolean(selectedKey && modelApiKeyAllows(selectedKey, target.id, provider))
+  const keyAllowed = Boolean(selectedKey && modelApiKeyAllowsTest(selectedKey, target.id, provider))
   const selectedKeyRef = React.useRef(selectedKey)
   selectedKeyRef.current = selectedKey
 
@@ -593,7 +615,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
 
   function parseTimeoutSecs(): number | null {
     const trimmed = timeoutInput.trim()
-    if (!trimmed) return DEFAULT_TIMEOUT_SECS
+    if (!trimmed) return defaultTestTimeoutSecs(mode)
     const value = Number(trimmed)
     if (!Number.isInteger(value) || value < MIN_TIMEOUT_SECS || value > MAX_TIMEOUT_SECS) {
       return null
@@ -917,7 +939,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
       toast(t('请先选择一把有效的 API Key'), 'err')
       return
     }
-    const timeoutSecs = parseTimeoutSecs() ?? DEFAULT_TIMEOUT_SECS
+    const timeoutSecs = parseTimeoutSecs() ?? DEFAULT_FINGERPRINT_TIMEOUT_SECS
     const runId = seq.current
     const testId = newTestId()
     setFpSlots(prev =>
@@ -1153,13 +1175,18 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
             { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
             { value: 'systemone', label: 'System One (/systemone)' },
           ]
-          : baseProtocols.filter(item =>
-            item.value !== 'images'
-            && item.value !== 'embeddings'
-            && item.value !== 'rerank'
-            && item.value !== 'decisions'
-            && item.value !== 'systemone',
-          )
+          : isTts
+            ? [{ value: 'tts', label: t('语音合成 (/audio/speech)') }]
+            : baseProtocols.filter(item =>
+              item.value !== 'images'
+              && item.value !== 'images_edits'
+              && item.value !== 'embeddings'
+              && item.value !== 'rerank'
+              && item.value !== 'decisions'
+              && item.value !== 'systemone'
+              && item.value !== 'tts'
+              && item.value !== 'gemini_tts',
+            )
   const protocolLabel = protocols.find(item => item.value === protocol)?.label || protocol
   const proxyItems: Array<{ value: string; label: string; disabled?: boolean }> = [
     { value: '', label: t('跟随账号配置') },
@@ -1638,7 +1665,7 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                     <TooltipTrigger render={<span className='tip-q' tabIndex={0} aria-label={t('超时时间的说明')} />}>?</TooltipTrigger>
                     <TooltipContent>
                       {mode === 'fingerprint'
-                        ? t('单轮探针的超时上限（默认 180 秒，可设 10～600 秒），多轮检测按每轮单独计时。')
+                        ? t('单轮探针的超时上限（默认 360 秒，可设 10～600 秒），多轮检测按每轮单独计时。')
                         : t('单次测试的超时上限（默认 180 秒，可设 10～600 秒）。')}
                     </TooltipContent>
                   </Tooltip>
@@ -1649,9 +1676,13 @@ export function ModelTestDialog({ target, onClose }: { target: ModelTestTarget; 
                   min={MIN_TIMEOUT_SECS}
                   max={MAX_TIMEOUT_SECS}
                   step={1}
-                  placeholder={String(DEFAULT_TIMEOUT_SECS)}
+                  placeholder={String(defaultTestTimeoutSecs(mode))}
                   value={timeoutInput}
-                  onChange={event => setTimeoutInput(event.currentTarget.value)}
+                  onChange={event => {
+                    const next = event.currentTarget.value
+                    timeoutTouchedRef.current = next.trim().length > 0
+                    setTimeoutInput(next)
+                  }}
                 />
               </div>
               <div className='flex flex-col gap-1.5'>

@@ -17,7 +17,7 @@ import { ProxyForm } from './accounts-proxy-form'
 import { useAddAccountProxy, useAddAccountProxyDraft } from './add-account-proxy'
 import { UserAgentInput, useUserAgentPresets, userAgentEditable } from './add-account-user-agent'
 import { BalanceQuerySection, balanceSpecOf, type BalanceFieldKey } from './balance-query'
-import { accountRequest } from './add-account-bridge'
+import { accountRequest, markProviderModelsConfigured, shared } from './add-account-bridge'
 import {
   ACCOUNT_CONCURRENCY_MAX as CONC_MAX,
   ACCOUNT_RPM_MAX as RPM_MAX,
@@ -25,7 +25,7 @@ import {
   ACCOUNT_RPM_WAIT_MAX as RPM_WAIT_MAX,
 } from './accounts-shared'
 
-export type AddPaneId = 'basic' | 'forwarding' | 'query' | 'limiter' | 'network'
+export type AddPaneId = 'basic' | 'models' | 'forwarding' | 'query' | 'limiter' | 'network'
 
 type BuildSettingsOptions = {
   supportsUsage: boolean
@@ -58,8 +58,15 @@ type AddAccountSettingsValue = {
   setBalanceValue: (key: BalanceFieldKey, next: string) => void
   limiterDraft: LimiterGroup[]
   setLimiterDraft: (next: LimiterGroup[]) => void
+  customModelIds: string[]
+  setCustomModelIds: React.Dispatch<React.SetStateAction<string[]>>
+  builtinModelChanges: Record<string, boolean>
+  setBuiltinModelChanges: React.Dispatch<React.SetStateAction<Record<string, boolean>>>
+  modelsConfigured: boolean
+  setModelsConfigured: (next: boolean) => void
   dirtyPanes: Record<AddPaneId, boolean>
   readSettingsPayload: (options: BuildSettingsOptions) => BuildSettingsResult
+  flushBuiltinModelChanges: (provider: string) => Promise<string | undefined>
   applySettingsAfterCreate: (
     accountId: string | undefined,
     provider: string,
@@ -103,6 +110,9 @@ export function AddAccountSettingsProvider({
   const [balanceValues, setBalanceValues] = React.useState<Record<string, string>>({})
   const [limiterDraft, setLimiterDraft] = React.useState<LimiterGroup[]>([])
   const [limiterDirty, setLimiterDirty] = React.useState(false)
+  const [customModelIds, setCustomModelIds] = React.useState<string[]>([])
+  const [builtinModelChanges, setBuiltinModelChanges] = React.useState<Record<string, boolean>>({})
+  const [modelsConfigured, setModelsConfigured] = React.useState(false)
 
   const initialUsageRef = React.useRef<UsageDraft>(usageDraftOf(null))
   const prevKeyRef = React.useRef(contextKey)
@@ -121,6 +131,9 @@ export function AddAccountSettingsProvider({
     setBalanceValues({})
     setLimiterDraft([])
     setLimiterDirty(false)
+    setCustomModelIds([])
+    setBuiltinModelChanges({})
+    setModelsConfigured(false)
     proxy.resetProxy()
   }, [proxy])
 
@@ -151,6 +164,9 @@ export function AddAccountSettingsProvider({
     balanceValues,
     limiterDraft,
     limiterDirty,
+    customModelIds,
+    builtinModelChanges,
+    modelsConfigured,
   })
   latestRef.current = {
     enabled,
@@ -163,6 +179,9 @@ export function AddAccountSettingsProvider({
     balanceValues,
     limiterDraft,
     limiterDirty,
+    customModelIds,
+    builtinModelChanges,
+    modelsConfigured,
   }
 
   const readSettingsPayload = React.useCallback((options: BuildSettingsOptions): BuildSettingsResult => {
@@ -216,29 +235,60 @@ export function AddAccountSettingsProvider({
     return { payload }
   }, [])
 
+  const flushBuiltinModelChanges = React.useCallback(async (
+    provider: string,
+  ): Promise<string | undefined> => {
+    const modelChanges = latestRef.current.builtinModelChanges
+    const modelItems = Object.entries(modelChanges).map(([id, enabledState]) => ({ id, enabled: enabledState }))
+    if (provider && (latestRef.current.modelsConfigured || modelItems.length > 0)) {
+      markProviderModelsConfigured(provider)
+    }
+    if (!provider || !modelItems.length) return undefined
+    try {
+      const batchFn = shared().workbuddyDesktop?.setModelStatesBatch
+      if (batchFn) {
+        await batchFn({ provider, items: modelItems })
+      } else {
+        await accountRequest('POST', '/api/models/state/batch', { provider, items: modelItems })
+      }
+      latestRef.current.builtinModelChanges = {}
+      setBuiltinModelChanges({})
+      return undefined
+    } catch {
+      return t('账号已添加，但模型启停设置未能同步保存，请在模型管理中重新确认。')
+    }
+  }, [])
+
   const applySettingsAfterCreate = React.useCallback(async (
     accountId: string | undefined,
     provider: string,
     options: Omit<BuildSettingsOptions, 'balanceScheme'>,
   ): Promise<string | undefined> => {
-    if (!accountId) return undefined
-    const effectiveUaEditable = options.uaEditable && userAgentEditable(provider)
-    const built = readSettingsPayload({
-      supportsUsage: options.supportsUsage,
-      uaEditable: effectiveUaEditable,
-    })
-    if ('error' in built) return built.error
-    if (!Object.keys(built.payload).length) return undefined
-    try {
-      await accountRequest('PATCH', `/api/accounts/${encodeURIComponent(accountId)}`, built.payload)
-      return undefined
-    } catch {
-      return t('账号已添加，但部分附加设置未能同步保存，请在账号设置中重新确认。')
+    const warnings: string[] = []
+    if (accountId) {
+      const effectiveUaEditable = options.uaEditable && userAgentEditable(provider)
+      const built = readSettingsPayload({
+        supportsUsage: options.supportsUsage,
+        uaEditable: effectiveUaEditable,
+      })
+      if ('error' in built) {
+        warnings.push(built.error)
+      } else if (Object.keys(built.payload).length) {
+        try {
+          await accountRequest('PATCH', `/api/accounts/${encodeURIComponent(accountId)}`, built.payload)
+        } catch {
+          warnings.push(t('账号已添加，但部分附加设置未能同步保存，请在账号设置中重新确认。'))
+        }
+      }
     }
-  }, [readSettingsPayload])
+    const modelWarning = await flushBuiltinModelChanges(provider)
+    if (modelWarning) warnings.push(modelWarning)
+    return warnings.length ? warnings.join('\n') : undefined
+  }, [flushBuiltinModelChanges, readSettingsPayload])
 
   const dirtyPanes: Record<AddPaneId, boolean> = React.useMemo(() => ({
     basic: false,
+    models: customModelIds.length > 0 || Object.keys(builtinModelChanges).length > 0,
     forwarding: !enabled || !allowRouteSkip || concDraft.trim() !== '0'
       || rpmDraft.trim() !== '0' || rpmWaitDraft.trim() !== String(RPM_WAIT_DEFAULT)
       || Boolean(userAgent.trim()),
@@ -246,7 +296,7 @@ export function AddAccountSettingsProvider({
       || Object.values(balanceValues).some(value => Boolean(value.trim())),
     limiter: limiterDirty || limiterDraft.length > 0,
     network: proxy.dirty,
-  }), [enabled, allowRouteSkip, concDraft, rpmDraft, rpmWaitDraft, userAgent, usageDraft, balanceValues, limiterDirty, limiterDraft.length, proxy.dirty])
+  }), [customModelIds.length, builtinModelChanges, enabled, allowRouteSkip, concDraft, rpmDraft, rpmWaitDraft, userAgent, usageDraft, balanceValues, limiterDirty, limiterDraft.length, proxy.dirty])
 
   const value = React.useMemo<AddAccountSettingsValue>(() => ({
     pane,
@@ -269,8 +319,15 @@ export function AddAccountSettingsProvider({
     setBalanceValue,
     limiterDraft,
     setLimiterDraft: updateLimiter,
+    customModelIds,
+    setCustomModelIds,
+    builtinModelChanges,
+    setBuiltinModelChanges,
+    modelsConfigured,
+    setModelsConfigured,
     dirtyPanes,
     readSettingsPayload,
+    flushBuiltinModelChanges,
     applySettingsAfterCreate,
     resetAll,
   }), [
@@ -286,8 +343,12 @@ export function AddAccountSettingsProvider({
     setBalanceValue,
     limiterDraft,
     updateLimiter,
+    customModelIds,
+    builtinModelChanges,
+    modelsConfigured,
     dirtyPanes,
     readSettingsPayload,
+    flushBuiltinModelChanges,
     applySettingsAfterCreate,
     resetAll,
   ])

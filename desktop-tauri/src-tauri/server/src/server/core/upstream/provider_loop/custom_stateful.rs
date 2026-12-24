@@ -69,9 +69,18 @@ pub(in super::super) async fn attempt_custom(
     ctx.telemetry.note_quota_channel(target.account.as_ref());
     ctx.telemetry
         .note_attempt(target.account_id.as_deref(), &attempt_account, &provider_id);
+    let system_proxy_when_unset = match ctx.proxy_override {
+        Some(override_proxy) => override_proxy.is_system_proxy(),
+        None => {
+            target.proxy.is_none()
+                && !crate::server::core::proxies::is_direct_config(
+                    target.account.as_ref().and_then(|account| account.get("proxy")),
+                )
+        }
+    };
     ctx.telemetry
         .note_attempt_started(&provider_id, &attempt_account);
-    ctx.telemetry.note_attempt_proxy(target.proxy.as_ref());
+    ctx.telemetry.note_attempt_proxy(target.proxy.as_ref(), system_proxy_when_unset);
     if let Some(notice) = target.proxy_notice.as_deref() {
         ctx.telemetry.note_attempt_notice(notice);
     }
@@ -80,7 +89,7 @@ pub(in super::super) async fn attempt_custom(
     // **即将发送**。`send_body` 对自定义 id 是零改写（它的模型名改写只认
     // modelRules），处理结果就是「提示词/脱敏后的客户端请求体」—— 自定义
     // 语义的改写（映射 alias → 真名、思考等级）在 forward 里做。
-    let native = if ctx.images.is_none() && !ctx.embeddings && !ctx.rerank && ctx.decision.is_none() && upstream::native_payload::eligible(ctx, &provider_id, target.account.as_ref())? { ctx.native } else { None };
+    let native = if ctx.images.is_none() && !ctx.embeddings && !ctx.tts && !ctx.rerank && ctx.decision.is_none() && upstream::native_payload::eligible(ctx, &provider_id, target.account.as_ref())? { ctx.native } else { None };
     let send = match match native {
         Some(native) => upstream::native_payload::prepare(ctx, native, &provider_id, target.account.as_ref(), degraded),
         None => send_body(ctx, &provider_id, target.account.as_ref(), degraded).await,
@@ -107,7 +116,7 @@ pub(in super::super) async fn attempt_custom(
                 .priority
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string()),
-            describe_proxy(target.proxy.as_ref()),
+            describe_proxy(target.proxy.as_ref(), system_proxy_when_unset),
         ),
     );
     // ── 轮询档的 429 补救：换下一个出口原地重发 ────────────────────
@@ -120,15 +129,6 @@ pub(in super::super) async fn attempt_custom(
     // 只对 429（`is_quota_limit`）动手：连接错误 / 5xx / 4xx 与出口无关，
     // 换出口只是白花一次往返（那类失败由调用方顺延下一个账号兜底）。
     let mut proxy = target.proxy.clone();
-    let system_proxy_when_unset = match ctx.proxy_override {
-        Some(override_proxy) => override_proxy.is_system_proxy(),
-        None => {
-            proxy.is_none()
-                && !crate::server::core::proxies::is_direct_config(
-                    target.account.as_ref().and_then(|account| account.get("proxy")),
-                )
-        }
-    };
     let mut rotate_left = if custom_forward::is_rotate_account(target.account.as_ref()) {
         MAX_ROTATE_EXIT_RETRIES
     } else {
@@ -160,6 +160,18 @@ pub(in super::super) async fn attempt_custom(
             .await
         } else if ctx.embeddings {
             Box::pin(custom_forward::forward_embeddings(
+                &service.store,
+                &provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                &send.body,
+                route_model,
+                proxy.clone(),
+                system_proxy_when_unset,
+                ctx.telemetry,
+            ))
+            .await
+        } else if ctx.tts {
+            Box::pin(custom_forward::forward_tts(
                 &service.store,
                 &provider_id,
                 target.account_id.as_deref().unwrap_or(""),
@@ -274,7 +286,7 @@ pub(in super::super) async fn attempt_custom(
                                 rotate_left -= 1;
                                 let reason = format!(
                                     "轮询换出口重试（下一个 {label}）：上游 {status} 表示该出口已用完额度",
-                                    label = describe_proxy(Some(&next)),
+                                    label = describe_proxy(Some(&next), false),
                                     status = error.status_code,
                                 );
                                 logging::verbose("[Upstream]", &format!("🔁 {reason}"));
@@ -436,8 +448,17 @@ pub(in super::super) async fn attempt_stateful(
     // 本路径的定稿在下面 match 的两个分支里 —— 有状态 provider 没有账号轮换，
     // 所以一轮就是一条明细，链路至多一项（`provider_loop` 的 `'accounts` 循环
     // 仍可能在外层顺延到下一个账号，那会走本函数第二次调用）。
+    let system_proxy = match ctx.proxy_override {
+        Some(override_proxy) => override_proxy.is_system_proxy(),
+        None => {
+            target.proxy.is_none()
+                && !crate::server::core::proxies::is_direct_config(
+                    target.account.as_ref().and_then(|account| account.get("proxy")),
+                )
+        }
+    };
     ctx.telemetry.note_attempt_started(provider_id, &attempt_account);
-    ctx.telemetry.note_attempt_proxy(target.proxy.as_ref());
+    ctx.telemetry.note_attempt_proxy(target.proxy.as_ref(), system_proxy);
     ctx.telemetry.note_upstream_model(wire_model);
     ctx.telemetry.note_upstream_reasoning(send.wire_reasoning.clone());
     if let Some(notice) = target.proxy_notice.as_deref() {
@@ -455,10 +476,18 @@ pub(in super::super) async fn attempt_stateful(
                 .priority
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".to_string()),
-            describe_proxy(target.proxy.as_ref()),
+            describe_proxy(target.proxy.as_ref(), system_proxy),
         ),
     );
-    let forwarded = if let Some(operation) = ctx.images {
+    let forwarded = if ctx.tts {
+        // 插件契约里还没有语音合成方法：与其把文本请求塞进对话通道让上游报错，
+        // 不如在这里明确回 501，用户能一眼看出是插件能力缺口。
+        Err(GatewayError::with_status(
+            501,
+            "该提供商的插件尚未声明语音合成能力（TTS），请改用自定义提供商的 Speech 协议",
+        )
+        .with_code("tts_not_supported"))
+    } else if let Some(operation) = ctx.images {
         adapter.forward_images(target.account_id.as_deref().unwrap_or(""), body,
             ctx.client_headers, target.proxy.clone(), operation, ctx.telemetry).await
     } else if let Some(native) = ctx.native.filter(|native| {

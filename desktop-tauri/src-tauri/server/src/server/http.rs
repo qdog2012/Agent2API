@@ -405,6 +405,30 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
             "/api/panel/change-password",
             post(api::panel::panel_change_password),
         )
+        .route(
+            "/api/panel/change-username",
+            post(api::panel::panel_change_username),
+        )
+        .route(
+            "/api/panel/ip-blacklist",
+            get(api::panel::panel_ip_blacklist_get),
+        )
+        .route(
+            "/api/panel/ip-blacklist/settings",
+            axum::routing::put(api::panel::panel_ip_blacklist_settings_put),
+        )
+        .route(
+            "/api/panel/ip-blacklist/ban",
+            post(api::panel::panel_ip_blacklist_ban),
+        )
+        .route(
+            "/api/panel/ip-blacklist/unban",
+            post(api::panel::panel_ip_blacklist_unban),
+        )
+        .route(
+            "/api/panel/ip-blacklist/clear",
+            post(api::panel::panel_ip_blacklist_clear),
+        )
         // ── 整库备份 / 恢复（密码加密完整包，兼容旧 SQL 导入）──
         // 挂 protected：导出把全部凭证写进指定路径，导入整体替换数据库，
         // 都是 /api/config 级别敏感；文件由后端按壳选的路径直读直写
@@ -638,6 +662,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/models/compact-routes", get(api::compact_routes::get_routes).put(api::compact_routes::put_routes))
         .route("/api/models/title-routes", get(api::title_routes::get_routes).put(api::title_routes::put_routes))
         .route("/api/models/state", post(api::model_manage::set_state))
+        .route("/api/models/state/batch", post(api::model_manage::set_state_batch))
+        .route("/api/models/auto-enable", post(api::model_manage::set_auto_enable))
         .route("/api/models/mappings", post(api::model_manage::add_mapping))
         .route("/api/models/mappings/remove", post(api::model_manage::remove_mapping))
         // 自定义模型（手动登记上游目录里没有的模型）
@@ -770,11 +796,13 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
                 .delete(api::task_plugins::remove),
         )
         .route("/api/task-plugins/{id}/export", get(api::task_plugins::export_single))
+        .route("/api/task-plugins/{id}/export-zip", get(api::task_plugins::export_zip))
         .route("/api/task-plugins/{id}/permissions", post(api::task_plugins::patch))
         .route("/api/local-collectors", get(api::local_collectors::list))
         .route("/api/local-collectors/install-store", post(api::local_collectors::install_store))
         .route("/api/local-collectors/enable", post(api::local_collectors::set_enabled))
         .route("/api/local-collectors/uninstall", post(api::local_collectors::uninstall))
+        .route("/api/local-collectors/{id}/export", get(api::local_collectors::export_pack))
         .route("/api/task-jobs", get(api::task_jobs::list).post(api::task_jobs::create))
         .route("/api/task-jobs/validate-cron", post(api::task_jobs::validate_cron))
         .route("/api/task-jobs/cron-preview", post(api::task_jobs::cron_preview))
@@ -834,6 +862,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
             )),
         )
         .route("/api/plugins/uninstall", post(api::plugins::uninstall))
+        .route("/api/plugins/{id}/export", get(api::plugins::export_pack))
         .route("/api/plugins/reload", post(api::plugins::reload))
         .route("/api/plugins/enable", post(api::plugins::set_enabled))
         .route("/api/plugins/provider", post(api::plugins::set_provider))
@@ -901,6 +930,10 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route(
             "/api/cors",
             get(api::cors::get_cors).put(api::cors::put_cors),
+        )
+        .route(
+            "/api/quota",
+            get(api::quota::get_settings).put(api::quota::put_settings),
         )
         // ── 保活换行丢弃开关 ──
         // 与 /api/sanitize、/api/debug 同形的单开关端点（GET 读 / PUT 写），挂
@@ -1107,6 +1140,8 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 注意：`/api/update`（没有尾斜杠）在 Node 里不命中前缀判定 → 全局 404，
         // 这里同样只注册 `{*rest}`（它要求至少一个非空段），行为一致。
         .route("/api/advertisements", get(api::advertisements::get))
+        .route("/api/vouchers/active", get(api::vouchers::active))
+        .route("/api/vouchers/claim", post(api::vouchers::claim))
         .route("/api/docs", get(api::docs::get))
         .route("/api/docs/refresh", post(api::docs::refresh))
         .route("/api/update/{*rest}", any(api::update::entry))
@@ -1162,6 +1197,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 文本响应统一 gzip：面板的 islands 产物与首屏 /api/session 都是大块文本，
         // 不压会让远程打开面板等上几十秒（见 compression 模块头）。只挂管理面 ——
         // 网关面的 /v1/* 是 SSE 流，不能在这里压。
+        .layer(middleware::from_fn(enforce_panel_ip_blacklist))
         .layer(middleware::from_fn(super::compression::gzip))
         .layer(middleware::from_fn_with_state(state.clone(), panel_drain_guard))
         // CORS 与 body 限制必须在最外层：404 与错误响应也要带 CORS 头
@@ -1236,6 +1272,7 @@ pub fn gateway_router(state: ServerState) -> Router {
         .route("/v1/models", get(api::chat::list_models))
         .route("/claude-desktop/v1/models", get(api::chat::list_claude_desktop_models))
         .route("/v1beta/models", get(api::gemini::list_models))
+        .route("/v1/quota", get(api::quota::quota))
         .route("/v1/images/files/{id}", get(api::images::download))
         // Ollama 兼容探针与模型元数据接口（免鉴权只读，带 Key 时按 KeyScope 过滤，与 /v1/models 同口径）
         .route("/api/version", get(api::ollama::version))
@@ -1305,6 +1342,7 @@ pub fn gateway_router(state: ServerState) -> Router {
         .route("/v1/images/generations", post(api::images::generations))
         .route("/v1/images/edits", post(api::images::edits))
         .route("/v1/embeddings", post(api::embeddings::create))
+        .route("/v1/audio/speech", post(api::tts::create))
         .route("/v1/rerank", post(api::rerank::create))
         .route("/v1/decisions", post(api::decisions::create_decisions))
         .route("/v1/systemone", post(api::decisions::create_systemone));
@@ -1354,6 +1392,7 @@ pub fn gateway_router(state: ServerState) -> Router {
         .layer(middleware::from_fn(require_api_key))
         .with_state(state);
     health.merge(open.merge(guarded))
+        .layer(middleware::from_fn(enforce_gateway_ip_blacklist))
         // CORS 挂在最外层：预检、404 与错误响应都要带上 CORS 头（同面板路由的口径）。
         // 只在设置里打开「网关跨域访问」后生效 —— 见 cors_gateway 的说明。
         // /health 自己那层无条件 CORS 在内侧，不受这个开关影响（见上面的说明）。
@@ -1724,6 +1763,54 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     errors::unauthorized_response()
 }
 
+/// 面板路由的 IP 黑名单拦截：仅作用于 `/api/*`（跳过本机桌面壳会话、登录页探活/品牌与
+/// `/api/panel/login`——后者自带拦截与登录失败通知）。
+async fn enforce_panel_ip_blacklist(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path.starts_with("/api/")
+        && path != "/api/panel/login"
+        && path != "/api/panel/status"
+        && path != "/api/panel/branding"
+        && path != "/api/panel/branding/logo"
+        && path != "/api/panel/cookie-probe"
+        && !crate::server::access::local_session_valid(request.headers())
+    {
+        if let Some(axum::extract::ConnectInfo(addr)) =
+            request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        {
+            let client_ip =
+                crate::server::trusted_proxies::resolve_client_ip(*addr, request.headers());
+            if let Some(blocked) = crate::server::access::ip_blacklist::check_blocked(client_ip, false) {
+                let message = crate::server::access::ip_blacklist::format_blocked_message(&blocked);
+                logging::log("[Security]", &format!("🚫 已拦截黑名单 IP 访问管理接口：{client_ip} {path}"));
+                return errors::management_error(429, &message);
+            }
+        }
+    }
+    next.run(request).await
+}
+
+/// 网关路由（`/v1/*` 等）的 IP 黑名单拦截：仅在黑名单范围配置为 `all` 时生效。
+async fn enforce_gateway_ip_blacklist(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path != "/health" {
+        if let Some(axum::extract::ConnectInfo(addr)) =
+            request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        {
+            let client_ip =
+                crate::server::trusted_proxies::resolve_client_ip(*addr, request.headers());
+            if let Some(blocked) = crate::server::access::ip_blacklist::check_blocked(client_ip, true) {
+                let message = crate::server::access::ip_blacklist::format_blocked_message(&blocked);
+                logging::log("[Security]", &format!("🚫 已拦截黑名单 IP 访问网关接口：{client_ip} {path}"));
+                return errors::GatewayError::with_status(429, message)
+                    .with_code("ip_blacklisted")
+                    .payload_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
 /// 去掉 `Bearer ` 前缀（大小写不敏感，`\s+` 至少一个空白）。
 /// 不匹配时**原样返回**整个字符串 —— 与 Node 的 `String.replace` 语义一致。
 pub(crate) fn strip_bearer_prefix(value: &str) -> &str {
@@ -1756,6 +1843,29 @@ pub fn raw_json(data: Value) -> Response {
 /// 所有 /api/* 路由都用它，保证与 Node 版 sendJson 的形状一致。
 pub fn ok_json(data: Value) -> Response {
     Json(json!({ "success": true, "data": data })).into_response()
+}
+
+/// 零堆拷贝地流式计算 JSON 对象的 SHA-256（供会话/路由快照版本校验复用）。
+pub(crate) fn sha256_json_hex(prefix: &[u8], value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = HashWriter(Sha256::new());
+    if !prefix.is_empty() {
+        writer.0.update(prefix);
+    }
+    let _ = serde_json::to_writer(&mut writer, value);
+    format!("{:x}", writer.0.finalize())
 }
 
 /// 管理 API 的不带 data 的成功响应：`{ success: true }`

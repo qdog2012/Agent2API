@@ -21,6 +21,10 @@ use super::storage::{Package, PackageSource};
 /// 后台自动检查的最小间隔（仅非强制直接刷新时参考）。
 const REFRESH_MS: i64 = 6 * 3_600_000;
 
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Entry {
@@ -29,6 +33,8 @@ struct Entry {
     available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    checked_at: i64,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -127,13 +133,14 @@ pub(super) async fn refresh(force: bool) -> Value {
 
 /// 安装或更新成功后，立即把该插件的本地更新状态写为最新，避免完成后界面仍残留旧提示。
 pub(super) async fn record_installed(package: &Package, installed_latest: bool) {
+    let now = crate::server::logging::now_ms();
     let entry = if installed_latest {
-        Entry { latest: installed_latest_label(package), available: false, error: None }
+        Entry { latest: installed_latest_label(package), available: false, error: None, checked_at: now }
     } else {
         let mut distribution = None;
         match tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            check_entry(package, true, &mut distribution),
+            check_entry(package, true, now, None, 0, &mut distribution),
         ).await {
             Ok(entry) => entry,
             Err(_) => Entry { error: Some("检查插件最新版本超时".into()), ..Entry::default() },
@@ -169,35 +176,118 @@ fn source_label(package: &Package) -> String {
     }
 }
 
+fn reuse_fresh_entry(
+    previous: Option<&Entry>,
+    fallback_checked_at: i64,
+    now: i64,
+) -> Option<Entry> {
+    let prev = previous?;
+    let prev_at = if prev.checked_at > 0 { prev.checked_at } else { fallback_checked_at };
+    if prev.error.is_none()
+        && !prev.latest.is_empty()
+        && prev_at > 0
+        && now.saturating_sub(prev_at) < REFRESH_MS
+    {
+        Some(Entry {
+            latest: prev.latest.clone(),
+            available: prev.available,
+            error: None,
+            checked_at: prev_at,
+        })
+    } else {
+        None
+    }
+}
+
 async fn check_entry(
     package: &Package,
     force: bool,
+    now: i64,
+    previous: Option<&Entry>,
+    fallback_checked_at: i64,
     distribution: &mut Option<Result<Value, String>>,
 ) -> Entry {
     match &package.source {
-        Some(PackageSource::Local { .. }) => Entry { latest: package.version.clone(), ..Entry::default() },
+        Some(PackageSource::Local { .. }) => Entry {
+            latest: package.version.clone(),
+            checked_at: now,
+            ..Entry::default()
+        },
         Some(PackageSource::Magpie { .. }) => {
+            if !force {
+                if let Some(latest) = super::catalog::magpie_version_for(&package.name) {
+                    return Entry {
+                        available: latest != package.version,
+                        latest,
+                        error: None,
+                        checked_at: now,
+                    };
+                }
+                if let Some(mut reused) = reuse_fresh_entry(previous, fallback_checked_at, now) {
+                    reused.available = reused.latest != package.version;
+                    return reused;
+                }
+            }
             if distribution.is_none() {
                 *distribution = Some(super::distribution::index().await);
             }
             match distribution.as_ref().expect("上一行刚填过") {
-                Ok(index) => magpie_entry(index, package),
+                Ok(index) => {
+                    let mut entry = magpie_entry(index, package);
+                    if entry.error.is_none() {
+                        entry.checked_at = now;
+                    }
+                    entry
+                }
                 Err(error) => Entry { error: Some(error.clone()), ..Entry::default() },
             }
         }
         Some(PackageSource::Github { repository, reference, commit, .. }) => {
             if !force {
                 if let Some(sha) = super::catalog::github_commit_for(repository, reference) {
-                    Entry { available: !sha.eq_ignore_ascii_case(commit), latest: sha[..12].to_string(), error: None }
-                } else {
-                    github_entry(repository, reference, commit).await
+                    return Entry {
+                        available: !sha.eq_ignore_ascii_case(commit),
+                        latest: sha[..12].to_string(),
+                        error: None,
+                        checked_at: now,
+                    };
                 }
-            } else {
-                github_entry(repository, reference, commit).await
+                if let Some(mut reused) = reuse_fresh_entry(previous, fallback_checked_at, now) {
+                    let prefix_matches = commit
+                        .get(..reused.latest.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&reused.latest));
+                    reused.available = !prefix_matches;
+                    return reused;
+                }
             }
+            let mut entry = github_entry(repository, reference, commit, force).await;
+            if entry.error.is_none() {
+                entry.checked_at = now;
+            }
+            entry
         }
         // 没有 source = npm 装的
-        None => npm_entry(&package.name, &package.version).await,
+        None => {
+            if !force {
+                if let Some(latest) = super::catalog::npm_version_for(&package.name) {
+                    return Entry {
+                        available: latest != package.version,
+                        latest,
+                        error: None,
+                        checked_at: now,
+                    };
+                }
+                if let Some(mut reused) = reuse_fresh_entry(previous, fallback_checked_at, now) {
+                    reused.available = reused.latest != package.version;
+                    return reused;
+                }
+            }
+            let mut entry = npm_entry(&package.name, &package.version, force).await;
+            if entry.error.is_none() {
+                entry.checked_at = now;
+            }
+            entry
+        }
     }
 }
 
@@ -206,20 +296,6 @@ async fn refresh_inner(force: bool) -> Result<Vec<CheckOutcome>, String> {
     let now = crate::server::logging::now_ms();
     let existing = cache();
     let names = super::runtime::package_names(&registry);
-    if !force && now.saturating_sub(existing.checked_at) < REFRESH_MS {
-        return Ok(registry.packages.iter().map(|package| {
-            let entry = existing.packages.get(&package.id).cloned().unwrap_or_default();
-            CheckOutcome {
-                id: package.id.clone(),
-                name: names.get(&package.id).cloned().unwrap_or_else(|| package.name.clone()),
-                current: package.version.clone(),
-                latest: entry.latest,
-                available: entry.available,
-                error: entry.error,
-                source_label: source_label(package),
-            }
-        }).collect());
-    }
     if registry.packages.is_empty() {
         if !existing.packages.is_empty() || force {
             let cached = Cache { checked_at: now, packages: BTreeMap::new() };
@@ -237,7 +313,15 @@ async fn refresh_inner(force: bool) -> Result<Vec<CheckOutcome>, String> {
     let mut packages = BTreeMap::new();
     let mut outcomes = Vec::with_capacity(registry.packages.len());
     for package in &registry.packages {
-        let entry = check_entry(package, force, &mut distribution).await;
+        let entry = check_entry(
+            package,
+            force,
+            now,
+            existing.packages.get(&package.id),
+            existing.checked_at,
+            &mut distribution,
+        )
+        .await;
         outcomes.push(CheckOutcome {
             id: package.id.clone(),
             name: names.get(&package.id).cloned().unwrap_or_else(|| package.name.clone()),
@@ -286,12 +370,21 @@ fn magpie_entry(index: &Value, package: &Package) -> Entry {
     if latest.is_empty() {
         return Entry { error: Some("官方分发索引里没有这个包".into()), ..Entry::default() };
     }
-    Entry { available: latest != package.version, latest, error: None }
+    Entry { available: latest != package.version, latest, error: None, checked_at: 0 }
 }
 
-async fn npm_entry(name: &str, version: &str) -> Entry {
+async fn npm_entry(name: &str, version: &str, force_live: bool) -> Entry {
     let url = format!("https://registry.npmjs.org/{}/latest", name.replace('/', "%2f"));
-    let latest = match super::download::npm_metadata(&url).await {
+    let fetched = if force_live {
+        super::download::npm_metadata_live(&url).await
+    } else {
+        match super::download::npm_metadata(&url).await {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) => super::download::npm_metadata_live(&url).await,
+            Err(error) => Err(error),
+        }
+    };
+    let latest = match fetched {
         Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|value| value["version"].as_str().map(str::to_string))
@@ -302,7 +395,7 @@ async fn npm_entry(name: &str, version: &str) -> Entry {
     if latest.is_empty() {
         return Entry { error: Some("npm 上没有这个包的版本信息".into()), ..Entry::default() };
     }
-    Entry { available: latest != version, latest, error: None }
+    Entry { available: latest != version, latest, error: None, checked_at: 0 }
 }
 
 fn friendly_github_update_error(error: String, reference: &str) -> String {
@@ -319,9 +412,9 @@ fn friendly_github_update_error(error: String, reference: &str) -> String {
     error
 }
 
-async fn github_entry(repository: &str, reference: &str, commit: &str) -> Entry {
-    match super::source::fetch_github_commit(repository, reference).await {
-        Ok(sha) => Entry { available: !sha.eq_ignore_ascii_case(commit), latest: sha[..12].to_string(), error: None },
+async fn github_entry(repository: &str, reference: &str, commit: &str, force_live: bool) -> Entry {
+    match super::source::fetch_github_commit(repository, reference, force_live).await {
+        Ok(sha) => Entry { available: !sha.eq_ignore_ascii_case(commit), latest: sha[..12].to_string(), error: None, checked_at: 0 },
         Err(error) => Entry {
             error: Some(friendly_github_update_error(error, reference)),
             ..Entry::default()
@@ -371,7 +464,7 @@ mod tests {
             let mut cached = cache();
             cached.packages.insert(
                 old_pkg.id.clone(),
-                Entry { latest: "4d9d2f32d7c2".into(), available: true, error: None },
+                Entry { latest: "4d9d2f32d7c2".into(), available: true, error: None, checked_at: 0 },
             );
             save_cache(&cached);
         }

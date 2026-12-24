@@ -76,7 +76,7 @@ const MAX_NAME_CHARS = 64
 const MAX_ACCOUNT_NAME_CHARS = 100
 
 /** Base URL 的填法：Anthropic / Gemini 走根地址，OpenAI 兼容要带 /v1（后端按协议拼路径） */
-const BASE_HINT_OPENAI = t('OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions 或 /systemone')
+const BASE_HINT_OPENAI = t('OpenAI 兼容填到 /v1；无需追加 /chat/completions、/responses、/embeddings、/rerank、/decisions、/systemone 或 /audio/speech')
 const BASE_HINT_ANTHROPIC = t('Anthropic 协议填根地址（无需追加 /v1/messages）')
 const BASE_HINT_GEMINI = t('Gemini 协议填根地址（无需追加 /v1beta/models）')
 const BASE_PLACEHOLDER_OPENAI = 'https://open.bigmodel.cn/api/paas/v4'
@@ -94,6 +94,9 @@ const FALLBACK_PROTOCOLS = [
   { value: 'rerank', label: 'Rerank (/rerank)' },
   { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
   { value: 'systemone', label: 'System One (/systemone)' },
+  { value: 'images_edits', label: 'OpenAI - Images Edit (/images/edits, JSON)' },
+  { value: 'tts', label: 'OpenAI - Speech (/audio/speech)' },
+  { value: 'gemini_tts', label: 'Gemini - Speech (/audio/speech, 翻译)' },
 ]
 
 const PROTOCOL_ID = 'custom-protocol-select'
@@ -168,8 +171,8 @@ function detectTrailingEndpoint(baseUrl: string, protocol: string): string | nul
     }
     return null
   }
-  if (/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone)$/i.test(trimmed)) {
-    return trimmed.replace(/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone)$/i, '')
+  if (/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone|audio\/speech)$/i.test(trimmed)) {
+    return trimmed.replace(/\/(?:chat\/completions|responses|messages|images\/generations|images\/edits|embeddings|rerank|decisions|systemone|audio\/speech)$/i, '')
   }
   return null
 }
@@ -631,11 +634,39 @@ export function CustomProviderBlock({
   )
 }
 
+/** 供「模型列表」分栏在新建自定义提供商时读取当前表单连接草稿以代拉上游模型 */
+export function readCustomCreateDraft(): {
+  protocol: string
+  baseUrl: string
+  apiKey: string
+  noAuth: boolean
+  headers?: Record<string, string>
+  headersError?: string
+} {
+  const protocol = readField(PROTOCOL_ID) || protocolOptions()[0].value
+  const baseUrl = readField(BASEURL_ID)
+  const apiKey = readField(APIKEY_ID)
+  const noAuth = readNoAuthDraft(NOAUTH_ID)
+  const headersResult = parseHeaderRows(createPayloadDraft.headers, t)
+  if ('error' in headersResult) {
+    return { protocol, baseUrl, apiKey, noAuth, headersError: headersResult.error }
+  }
+  return {
+    protocol,
+    baseUrl,
+    apiKey,
+    noAuth,
+    ...(Object.keys(headersResult.headers).length ? { headers: headersResult.headers } : {}),
+  }
+}
+
 /* ─── 底部操作条上的主按钮 ─────────────────── */
 
 type FootContext = {
   presetKey: string
   providerId: string
+  customModelIds: string[]
+  modelsConfigured: boolean
   setBusy: (value: boolean) => void
   setHint: (message: string) => void
   setDuplicates: (providers: CustomProviderRecord[]) => void
@@ -756,6 +787,9 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       if (quirks.anthropicToolType) payload.anthropicToolType = quirks.anthropicToolType
       if (preset?.clientEmulation) payload.clientEmulation = preset.clientEmulation
       if (createScheme) payload.balanceScheme = createScheme
+      if (context.customModelIds.length > 0) {
+        payload.models = context.customModelIds.map(id => ({ id, enabled: true, reasoning: '' }))
+      }
     }
     // 合并右侧分栏配置（启用态 / 失败换号 / 并发 / UA / 自动查询与查询凭证 / 限制器 / 代理）
     Object.assign(payload, settingsResult.payload)
@@ -771,6 +805,16 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       const data = (await shared().wbProviders?.customRequest?.(
         'POST', target ? '/api/accounts' : '/api/custom-providers', payload,
       )) as { provider?: { id?: string; name?: string }; account?: { name?: string }; created?: boolean } | null
+      const selectedModelIds = [...context.customModelIds]
+      const configuredModels = context.modelsConfigured || selectedModelIds.length > 0
+      if (target && selectedModelIds.length > 0) {
+        try {
+          await shared().wbProviders?.refreshCustom?.()
+          await shared().wbModelsCustom?.addModels?.(target.id, selectedModelIds)
+        } catch {
+          toast(t('账号已添加，但部分所选模型未能写入，请在模型管理中重新添加'), 'warn')
+        }
+      }
       clearFields([NAME_ID, BASEURL_ID, APIKEY_ID])
       writeNoAuthDraft(NOAUTH_ID, false)
       resetCreatePayloadDraft()
@@ -778,11 +822,13 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       const message = target
         ? addedMessage(data?.account?.name || target.name || '', data?.created)
         : t('✅ 已创建自定义提供商「{name}」并添加账号', { name: data?.provider?.name || name })
-      const fetchTarget = !target && data?.provider?.id
-        ? { providerId: data.provider.id, name: data.provider.name || name }
-        : (target && targetWasFirstAndEmpty
-          ? { providerId: target.id, name: target.name || name }
-          : undefined)
+      const fetchTarget = configuredModels
+        ? undefined
+        : (!target && data?.provider?.id
+          ? { providerId: data.provider.id, name: data.provider.name || name }
+          : (target && targetWasFirstAndEmpty
+            ? { providerId: target.id, name: target.name || name }
+            : undefined))
       await afterCustomAdd(message, fetchTarget)
     } catch (error) {
       showSubmitError(context, error)
@@ -840,14 +886,26 @@ async function submitExisting(context: FootContext): Promise<void> {
       const data = (await shared().wbProviders?.customRequest?.(
         'POST', '/api/accounts', payload,
       )) as { account?: { name?: string }; created?: boolean } | null
+      const selectedModelIds = [...context.customModelIds]
+      const configuredModels = context.modelsConfigured || selectedModelIds.length > 0
+      if (selectedModelIds.length > 0) {
+        try {
+          await shared().wbProviders?.refreshCustom?.()
+          await shared().wbModelsCustom?.addModels?.(providerId, selectedModelIds)
+        } catch {
+          toast(t('账号已添加，但部分所选模型未能写入，请在模型管理中重新添加'), 'warn')
+        }
+      }
       clearFields([EXISTING_APIKEY_ID, EXISTING_NAME_ID])
       writeNoAuthDraft(EXISTING_NOAUTH_ID, false)
       context.resetSettings()
       const providerName = selectedProvider.name || ''
       const label = data?.account?.name || providerName
-      const fetchTarget = wasFirstAndEmpty
-        ? { providerId, name: providerName || providerId }
-        : undefined
+      const fetchTarget = configuredModels
+        ? undefined
+        : (wasFirstAndEmpty
+          ? { providerId, name: providerName || providerId }
+          : undefined)
       await afterCustomAdd(addedMessage(label, data?.created), fetchTarget)
     } catch (error) {
       showSubmitError(context, error)
@@ -882,6 +940,8 @@ export function CustomFootActions({
   const context: FootContext = {
     presetKey,
     providerId,
+    customModelIds: settings.customModelIds,
+    modelsConfigured: settings.modelsConfigured,
     setBusy,
     setHint,
     setDuplicates,

@@ -101,17 +101,22 @@
       id: 'models',
       mode: 'table',
       root: '.page[data-page="gateway"] table.models-table',
-      // 与 models-panel-state.ts 的 COLUMNS、models-page.tsx 的 <colgroup> 顺序一致（方案 A 精简 6 列默认视图）。
+      // 递增 storeVersion 自动清掉旧版缓存，启用舒适列宽 + Excel 式横向滚动与右侧冻结操作列。
+      storeVersion: 4,
+      // 与 models-panel-state.ts 的 COLUMNS、models-page.tsx 的 <colgroup> 顺序一致（共 10 列，含「行为指纹」）。
+      // minWidth 是各列舒适展示内容的保底宽度（默认 7 列合计 1120px，窗宽不足时自然横向滚动，不再硬挤成省略号）；
+      // dragMinWidth 是用户主动拖窄该列时的最小像素限制（固定按钮列按按钮紧凑宽兜底，普通列可压到 56px）。
       columns: [
-        { key: 'check', minWidth: 38 },
-        { key: 'model', minWidth: 168 },
+        { key: 'check', minWidth: 38, fixedWidth: 38, dragMinWidth: 38 },
+        { key: 'model', minWidth: 216 },
+        { key: 'fingerprint', minWidth: 112 },
         { key: 'rate', minWidth: 64 },
-        { key: 'pricing', minWidth: 110 },
+        { key: 'pricing', minWidth: 156 },
         { key: 'visibility', minWidth: 66 },
         { key: 'source', minWidth: 62 },
-        { key: 'spec', minWidth: 126 },
-        { key: 'alias', minWidth: 260 },
-        { key: 'act', minWidth: 168 },
+        { key: 'spec', minWidth: 128 },
+        { key: 'alias', minWidth: 342 },
+        { key: 'act', minWidth: 128, fixedWidth: 128, dragMinWidth: 108 },
       ],
       columnsOf: visibleColumnsOf(() => window.wbModelsPanel?.visibleColumns?.()),
     },
@@ -154,6 +159,7 @@
         { key: 'time', sel: '.req-time', track: '68px' },
         { key: 'process', sel: '.req-process', track: '118px' },
         { key: 'source', sel: '.req-source', track: 'minmax(92px, 0.78fr)' },
+        { key: 'clientIp', sel: '.req-client-ip', track: '126px' },
         { key: 'target', sel: '.req-target', track: 'minmax(110px, 0.94fr)' },
         { key: 'model', sel: '.req-model', track: 'minmax(132px, 1.2fr)' },
         { key: 'id', sel: '.req-id', track: '120px' },
@@ -298,6 +304,13 @@
   /** 每张表的覆盖值：列 key → 像素宽（没拖过的列没有键） */
   const states = new Map();
 
+  /** 用户主动拖窄与恢复持久化列宽时允许的最小宽度（固定按钮列保底不破，普通列可压到 56px） */
+  function dragMinWidthOf(column) {
+    if (column.dragMinWidth !== undefined) return column.dragMinWidth;
+    if (column.fixedWidth) return Math.min(column.fixedWidth, column.minWidth ?? column.fixedWidth);
+    return MIN_WIDTH;
+  }
+
   function stateOf(table) {
     const cached = states.get(table.id);
     if (cached) return cached;
@@ -310,8 +323,10 @@
           if (key === '_v') continue;
           const width = Number(value);
           const column = table.columns.find(item => item.key === key);
-          if (column && Number.isFinite(width) && width >= Math.min(MIN_WIDTH, column.minWidth ?? MIN_WIDTH)) {
-            overrides[key] = Math.max(Math.round(width), column.minWidth ?? MIN_WIDTH);
+          if (!column || !Number.isFinite(width)) continue;
+          const floor = dragMinWidthOf(column);
+          if (width >= Math.min(MIN_WIDTH, floor)) {
+            overrides[key] = Math.max(Math.round(width), floor);
           }
         }
       }
@@ -375,20 +390,91 @@
     const { overrides } = stateOf(table);
 
     if (table.mode === 'table') {
-      for (const column of activeColumns(table)) {
+      const columns = activeColumns(table);
+      const hasOverride = columns.some(column => overrides[column.key]);
+      if (!hasOverride) {
+        for (const column of columns) {
+          const col = root.querySelector(`col[data-col="${column.key}"]`);
+          if (col) col.style.removeProperty('width');
+        }
+        root.style.removeProperty('width');
+        root.style.minWidth = tableMinWidthOf(table, columns) + 'px';
+        return;
+      }
+
+      // 只要存在已拖动覆盖的列，就为所有可见列显式计算像素宽度：
+      //   · 被拖列严格按覆盖值；
+      //   · 固定像素列（fixedWidth）保持固定宽度；
+      //   · 其余列至少守住各自登记的 minWidth，容器尚有富余宽度时按 minWidth 权重分配，
+      //     空间不足时同步撑大表格总宽并触发横向滚动，避免未拖动列被压到 minWidth 以下。
+      const containerWidth = root.parentElement?.clientWidth || 0;
+      const widths = new Map();
+      const flexCols = [];
+      let floorSum = 0;
+      let flexWeightSum = 0;
+
+      for (const column of columns) {
+        if (overrides[column.key]) {
+          const w = Math.round(overrides[column.key]);
+          widths.set(column.key, w);
+          floorSum += w;
+        } else if (column.fixedWidth) {
+          const w = Math.round(column.fixedWidth);
+          widths.set(column.key, w);
+          floorSum += w;
+        } else {
+          const floor = Math.round(Math.max(column.minWidth ?? MIN_WIDTH, fixedPxOf(table, column)));
+          widths.set(column.key, floor);
+          floorSum += floor;
+          flexCols.push({ column, floor });
+          flexWeightSum += floor;
+        }
+      }
+
+      let totalWidth = floorSum;
+      const extra = containerWidth > floorSum ? containerWidth - floorSum : 0;
+      if (extra > 0 && flexCols.length > 0 && flexWeightSum > 0) {
+        let distributed = 0;
+        flexCols.forEach(({ column, floor }, idx) => {
+          const share = idx === flexCols.length - 1
+            ? extra - distributed
+            : Math.floor((extra * floor) / flexWeightSum);
+          distributed += share;
+          widths.set(column.key, floor + share);
+        });
+        totalWidth = floorSum + distributed;
+      } else if (extra > 0 && columns.length > 0) {
+        // 所有可见列都有覆盖值且合计仍小于容器宽度时，把富余宽度交给右侧兜底列吸收，
+        // 避免表格整体缩窄后在右侧露出空白、让固定操作列脱离容器右边缘：
+        //   · 优先选最近被拖动列右侧最靠右的非固定列（如拖窄「上游模型」时由「模型映射」补宽）；
+        //   · 若拖的是最右非固定列本身，交由末列吸收，拖动中与松手后均不回弹。
+        const anchorKey = table.lastDraggedKey || '';
+        const dragIdx = anchorKey
+          ? columns.findIndex(column => column.key === anchorKey)
+          : -1;
+        let filler = null;
+        if (dragIdx >= 0) {
+          for (let i = columns.length - 1; i > dragIdx; i--) {
+            if (!columns[i].fixedWidth) { filler = columns[i]; break; }
+          }
+          if (!filler) filler = columns[columns.length - 1];
+        } else {
+          for (let i = columns.length - 1; i >= 0; i--) {
+            if (!columns[i].fixedWidth) { filler = columns[i]; break; }
+          }
+          if (!filler) filler = columns[columns.length - 1];
+        }
+        widths.set(filler.key, (widths.get(filler.key) || 0) + extra);
+        totalWidth = floorSum + extra;
+      }
+
+      for (const column of columns) {
         const col = root.querySelector(`col[data-col="${column.key}"]`);
         if (!col) continue;
-        const width = overrides[column.key];
-        // 没拖过的列不留 inline style：CSS 的百分数仍然管着它
-        if (width) col.style.width = width + 'px';
-        else col.style.removeProperty('width');
+        col.style.width = `${widths.get(column.key)}px`;
       }
-      // 表格的宽度下限：固定列（拖过的 + 默认就写死像素的）加上其余列各自的
-      // 56px 兜底（**合计**下限，见 tableMinWidthOf）。容器更宽时它不起作用
-      // （width: 100% 更大）；只有拖动把总宽顶出容器之后，它才让其余列停在
-      // 兜底份额上，多出来的部分交给横向滚动条 —— 不写它的话其余列会被压成
-      // 0 宽（见模块头的实测记录）。
-      root.style.minWidth = tableMinWidthOf(table, activeColumns(table)) + 'px';
+      root.style.minWidth = `${totalWidth}px`;
+      root.style.width = `${totalWidth}px`;
       return;
     }
 
@@ -402,16 +488,14 @@
     //     对不上，整行错位（第一格吃掉第二格的宽度）。这一条以前漏了：
     //     藏列之后只要没拖过任何列宽，就退回 CSS 默认 —— 正是最容易踩到的路径
     //     （新用户第一次试列设置）。
-    // 两者都不成立时摘掉变量，走 CSS 默认 —— 与接入列设置之前完全一致。
+    // 始终按当前可见列写出轨道变量，避免全部隐藏列开启且无覆盖值时错误回退到只含默认列的 CSS 轨道。
     const columns = activeColumns(table);
-    const untouched = columns.length === table.columns.length
-      && columns.every((column, index) => column === table.columns[index]);
-    if (untouched && !columns.some(column => overrides[column.key])) {
-      root.style.removeProperty(table.varName);
-    } else {
+    if (columns.length > 0) {
       root.style.setProperty(table.varName, columns
         .map(column => (overrides[column.key] ? `${overrides[column.key]}px` : column.track))
         .join(' '));
+    } else {
+      root.style.removeProperty(table.varName);
     }
     // 行宽下限单独算，与「拖没拖过」无关：没拖过也可能溢出（默认轨道里的定宽列
     // 加起来就超了）。固定列占满容器时行与表头要跟着撑到内容宽，溢出那截才有
@@ -587,6 +671,7 @@
       const startWidth = grip.parentElement.getBoundingClientRect().width;
       const total = trackSpace(table, root);
       const limit = limitOf(table, total, column.key, startWidth);
+      table.lastDraggedKey = column.key;
       grip.classList.add('active');
       document.body.classList.add('col-resizing');
       // 捕获失败（合成事件、老内核）不影响功能：全局监听那条路照旧
@@ -595,7 +680,9 @@
       const move = moveEvent => {
         // 兜底一：没按住任何键就不是拖动（捕获失效时事件会漏到这里）
         if (moveEvent.buttons === 0) { up(); return; }
-        const minWidth = column.minWidth ?? MIN_WIDTH;
+        // 用户主动向左拖窄某一列时允许压到 dragMinWidth（默认 56px），而不是卡死在自动分配的 minWidth；
+        // 固定按钮列（如操作列）通过显式 dragMinWidth 保留按钮所需宽度，避免内容溢出。
+        const minWidth = dragMinWidthOf(column);
         applyWidth(table, column.key, clamp(startWidth + moveEvent.clientX - startX, minWidth, limit));
       };
       const up = () => {
@@ -660,6 +747,22 @@
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
       else Promise.resolve().then(flush);
     }).observe(root, { childList: true, subtree: true });
+
+    // 监听滚动容器尺寸变化（切页显示、侧栏/提供商栏折叠展开），及时按最新容器宽重算列宽
+    if (table.mode === 'table' && typeof ResizeObserver === 'function' && root.parentElement) {
+      let resizePending = false;
+      let lastWidth = root.parentElement.clientWidth;
+      new ResizeObserver(() => {
+        const nextWidth = root.parentElement?.clientWidth || 0;
+        if (nextWidth === lastWidth) return;
+        lastWidth = nextWidth;
+        if (resizePending) return;
+        resizePending = true;
+        const flush = () => { resizePending = false; paint(table); };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
+        else Promise.resolve().then(flush);
+      }).observe(root.parentElement);
+    }
   }
 
   /** 接入一张表：恢复列宽 → 补把手 → 绑事件 → 装上重绘观察者 */
@@ -876,5 +979,16 @@
   }
 
   // 供别处重画用（表格自己重绘了列宽骨架时调一次）
+  let resizeRaf = 0;
+  window.addEventListener('resize', () => {
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      for (const table of TABLES) {
+        if (table.mode === 'table' && rootOf(table)) paint(table);
+      }
+    });
+  });
+
   window.wbTableColumns = { paint, grips: paintGrips, register, repaint };
 })();

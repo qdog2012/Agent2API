@@ -282,6 +282,18 @@ fn validate_parameters(
     Ok(())
 }
 
+/// 该模型在所有可用提供商下是否都**只能改图**（配的是 `images_edits` 协议）。
+fn is_edit_only_model(model: &str) -> bool {
+    let providers = catalog::forwarding_providers(model);
+    !providers.is_empty()
+        && providers.iter().all(|provider| {
+            crate::server::core::custom_providers::is_custom_provider_id(provider)
+                && crate::server::core::custom_providers::effective_protocol_for(provider, Some(model))
+                    .as_deref()
+                    == Some(crate::server::core::custom_providers::PROTOCOL_IMAGES_EDITS)
+        })
+}
+
 fn resolve_model(
     state: &ServerState,
     payload: &mut Value,
@@ -335,6 +347,13 @@ fn resolve_model(
         .iter()
         .any(|provider| key_scope::allows_provider(scope, provider))
     {
+        // 该模型配的是「只改图」协议时，给出可直接照做的提示：换成改图入口。
+        if operation == image_models::ImageOperation::Generate && is_edit_only_model(&requested) {
+            return Err(GatewayError::bad_request(format!(
+                "模型 '{requested}' 配置为图片编辑协议，请通过 POST /v1/images/edits 调用"
+            ))
+            .with_code("image_edit_required"));
+        }
         return Err(GatewayError::bad_request(format!(
             "模型 '{requested}' 没有获准使用的{}通道，请从 GET /v1/models 选择对应能力的模型并更新插件", operation.label()
         )).with_code(if operation == image_models::ImageOperation::Edit {
@@ -362,14 +381,6 @@ pub async fn generations(
 ) -> Response {
     let started_at = logging::now_ms();
     let source = pipeline::request_source(&headers, key_identity, client_ip);
-    if crate::server::config::current().privacy_settings().settings.enabled {
-        let error = GatewayError::bad_request(
-            "隐私脱敏已开启，图片生成接口不支持本地脱敏，未转发",
-        )
-        .with_code("privacy_unsupported_endpoint");
-        pipeline::record_early_failure(&state, started_at, "", "", "images_generations", &source, &error);
-        return error.payload_response();
-    }
     let payload = match serde_json::from_slice::<Value>(&body) {
         Ok(payload) => payload,
         Err(_) => {
@@ -407,14 +418,6 @@ pub async fn edits(
 ) -> Response {
     let started_at = logging::now_ms();
     let source = pipeline::request_source(&headers, key_identity, client_ip);
-    if crate::server::config::current().privacy_settings().settings.enabled {
-        let error = GatewayError::bad_request(
-            "隐私脱敏已开启，图片编辑接口不支持本地脱敏，未转发",
-        )
-        .with_code("privacy_unsupported_endpoint");
-        pipeline::record_early_failure(&state, started_at, "", "", "images_edits", &source, &error);
-        return error.payload_response();
-    }
     let payload = match super::image_input::parse(request, &state).await {
         Ok(payload) => payload,
         Err(error) => {

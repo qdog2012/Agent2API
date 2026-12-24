@@ -37,17 +37,21 @@ import {
   exportAccounts,
   importAccounts,
   openPasswordDialog,
+  openUsernameDialog,
   panelLogout,
   refreshCors,
+  refreshQuotaApi,
   refreshRetention,
   refreshStorage,
   saveCors,
+  saveQuotaApi,
   saveRequestLogEnabled,
   saveRetentionField,
   type SettingsSnapshot,
   type StorageState,
 } from '../settings-state'
 import { CaptchaSettingsPanel } from '../settings-captcha'
+import { IpBlacklistSettingsPanel } from '../settings-ip-blacklist'
 import { CloudSyncPanel } from '../settings-cloud-sync'
 import { DatabaseBackupPanel } from '../settings-database-backup'
 import { OauthSettingsPanel } from '../settings-oauth'
@@ -101,6 +105,38 @@ export function SecurityPane({ snap }: { snap: SettingsSnapshot }) {
                 : snap.cors.on ? STATES.corsOn : STATES.corsOff}
           </div>
           <div className='hint retention-note'>{NOTES.cors}</div>
+        </CardContent>
+      </Card>
+
+      <Card render={<section />} className='panel'>
+        <PanelHead
+          title={t('额度快照只读接口')}
+          tip={TIPS.quotaApi}
+          badge={snap.quotaApi.status === 'ready'
+            ? (snap.quotaApi.on ? <StatusBadge tone='ok'>{t('已开启')}</StatusBadge> : <StatusBadge tone='idle'>{t('已关闭')}</StatusBadge>)
+            : snap.quotaApi.status === 'unavailable'
+              ? <StatusBadge tone='bad'>{t('不可用')}</StatusBadge>
+              : <StatusBadge tone='idle'>{t('检测中…')}</StatusBadge>}
+          actions={<RefreshButton id='btn-quota-api-refresh' onClick={() => void refreshQuotaApi()} />}
+        />
+        <CardContent className='panel-body'>
+          <div className='settings-switches'>
+            <SwitchRow
+              id='settings-quota-api'
+              label={t('允许通过网关 API Key 读取本地缓存的提供商额度快照（GET /v1/quota）')}
+              checked={snap.quotaApi.on}
+              disabled={snap.quotaApi.status !== 'ready' || snap.busy === 'quotaApi'}
+              onCheckedChange={next => void saveQuotaApi(next)}
+            />
+          </div>
+          <div className='settings-state'>
+            {snap.quotaApi.status === 'loading'
+              ? STATES.appLoading
+              : snap.quotaApi.status === 'unavailable'
+                ? STATES.quotaApiUnavailable
+                : snap.quotaApi.on ? STATES.quotaApiOn : STATES.quotaApiOff}
+          </div>
+          <div className='hint retention-note'>{NOTES.quotaApi}</div>
         </CardContent>
       </Card>
     </>
@@ -193,10 +229,18 @@ export function AccountPane({ snap }: { snap: SettingsSnapshot }) {
                   {account.username || '—'}
                 </ItemTitle>
                 <ItemDescription>
-                  {t('修改密码后其他设备会话将失效，当前会话保留')}
+                  {t('修改账号或密码后其他设备会话将失效，当前会话保留')}
                 </ItemDescription>
               </ItemContent>
-              <ItemActions>
+              <ItemActions className='flex flex-wrap gap-2'>
+                <Button
+                  id='btn-account-change-username'
+                  variant='outline'
+                  size='sm'
+                  onClick={() => openUsernameDialog()}
+                >
+                  {t('修改账号')}
+                </Button>
                 <Button
                   id='btn-account-change-password'
                   variant='outline'
@@ -264,6 +308,7 @@ export function AccountPane({ snap }: { snap: SettingsSnapshot }) {
       ) : null}
 
       <CaptchaSettingsPanel disabled={snap.busy !== null} />
+      <IpBlacklistSettingsPanel disabled={snap.busy !== null} />
       <OauthSettingsPanel />
     </>
   )

@@ -156,6 +156,11 @@ pub const KEY_CLINE_UPSTREAM_HEADERS: &str = "clineUpstreamHeaders";
 /// （见 `http::panel_router` 与 `http::cors`）。
 pub const KEY_CORS_ENABLED: &str = "corsEnabled";
 
+/// 配额查询 API 是否允许访问（默认关闭）。
+///
+/// 开关由管理面 GET/PUT /api/quota 读写；缺失或非布尔值均回退关闭。
+pub const KEY_QUOTA_API_ENABLED: &str = "quotaApiEnabled";
+
 /// 「丢弃保活换行分片」开关的键（详见 `core::upstream::sse::is_newline_keepalive`）。
 ///
 /// 打开后，**声明了该能力位的**提供商（目前只有 WorkBuddy 与 AutoClaw）在下发
@@ -537,8 +542,8 @@ pub const DEFAULT_REPORT_AUTO_REFRESH_SECONDS: i64 = 15;
 /// `scheduledTasks.updateCheck.interval` 的配置按原值跑（`interval_field`
 /// 只在键缺失或越界时才回落到默认），所以调整它不会改写老用户的设置。
 pub const DEFAULT_UPDATE_CHECK_MINUTES: i64 = 60;
-/// Magpie 插件清单与更新检查默认间隔（分钟）：10 分钟。
-pub const DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES: i64 = 10;
+/// Magpie 插件清单与更新检查默认间隔（分钟）：30 分钟。
+pub const DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES: i64 = 30;
 
 /// 间隔型任务的取值范围。上下限分两套（分钟 / 秒），因为两类任务的合理区间
 /// 差着量级：后端维护任务按分钟（1 分钟～1 天），前端刷新按秒（1 秒～10 分钟）。

@@ -895,7 +895,9 @@ fn stored_route(route: Value, keep_full: bool) -> Value {
         "scope", "strategy", "sticky", "priority", "stickyHit", "picked", "pickedCandidate",
         "sessionId", "stickyId", "sessionSource",
         "orderedTotal", "blockedTotal", "queuedTotal", "blockedByReason",
+        "localQueueWaitMs", "localQueueReason",
         "visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel",
+        "serviceTier",
     ] {
         if let Some(value) = object.get(key) {
             kept.insert(key.to_string(), value.clone());
@@ -1454,6 +1456,12 @@ mod route_summary_tests {
             "blockedByReason": {"cooldown": 4},
             "parallel": {"enabled": true, "concurrency": 2},
             "visionCompatibility": {"mode": "assist_call"},
+            "serviceTier": {
+                "requested": "priority",
+                "outbound": "priority",
+                "response": "priority",
+                "adaptation": "passthrough"
+            },
             "configSnapshot": {
                 "groupId": "grp-1",
                 "groupName": "Pro",
@@ -1467,6 +1475,10 @@ mod route_summary_tests {
         assert_eq!(compact["priority"], "sticky_first");
         assert_eq!(compact["parallel"]["concurrency"], 2);
         assert_eq!(compact["visionCompatibility"]["mode"], "assist_call");
+        assert_eq!(compact["serviceTier"]["requested"], "priority");
+        assert_eq!(compact["serviceTier"]["outbound"], "priority");
+        assert_eq!(compact["serviceTier"]["response"], "priority");
+        assert_eq!(compact["serviceTier"]["adaptation"], "passthrough");
         assert_eq!(compact["configSnapshot"]["groupId"], "grp-1");
         assert!(compact["configSnapshot"].get("members").is_none());
         let ordered = compact["ordered"].as_array().expect("ordered array");

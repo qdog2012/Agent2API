@@ -13,19 +13,23 @@
 //!   · 注入的桥接脚本只在 index.html 上发生，其它原样透出。
 //!
 //! ── 缓存 ────────────────────────────────────────────────────
-//! 分两档处理，既保证网页端升级后立即加载新版前端，也兼顾局域网直连的 304 速度：
+//! 分三档处理，既保证网页端升级后立即加载新版前端，也避免重复校验与重下：
 //!   · 入口页（`.html`）与 Service Worker（`sw.js`）：响应 `Cache-Control:
 //!     no-store, no-cache, must-revalidate` 且不回 304，保证浏览器、CDN 与反向代理
 //!     每次都拿到最新的页面清单与资源版本；
-//!   · 其余子资源（`.js` / `.css` / 图标 / 清单等）：带 ETag 与 `Cache-Control:
+//!   · 带内容指纹的按需分片（`/islands/chunks/*`）以及 `?v=` 与当前文件指纹一致
+//!     的静态子资源：响应 `Cache-Control: public, max-age=31536000, immutable`，
+//!     同版本内直接走浏览器本地缓存，零往返、零重下；
+//!   · 其余子资源（无 `?v=` 或版本串不匹配）：带 ETag 与 `Cache-Control:
 //!     no-cache, must-revalidate`，支持 If-None-Match 304 秒开；同时在服务 `.html`
 //!     时为页面引用的本地静态资源自动追加 `?v=<版本+文件指纹>` 查询串，即使前方 CDN
-//!     （如 Cloudflare 默认 4 小时策略）给 `.js`/`.css` 覆盖了长 `max-age`，
-//!     新版入口页给出的 `?v=` 也会命中全新缓存键，彻底杜绝「后端已升级、前端仍读旧版」。
+//!     给 `.js`/`.css` 覆盖了长 `max-age`，新版入口页给出的 `?v=` 也会命中全新缓存键。
 //! 压缩由 `compression` 中间件统一处理，这里只声明 `Vary: Accept-Encoding`。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, Request, Response, StatusCode};
@@ -35,10 +39,31 @@ use crate::server::errors;
 
 /// 入口页（HTML）与 Service Worker：禁存旧副本并跳过 304，确保更新后立刻切到新版。
 const CACHE_CONTROL_ENTRYPOINT: &str = "no-store, no-cache, must-revalidate";
+/// 内容哈希分片与匹配当前 `?v=` 的版本化子资源：长期强缓存，零回源校验。
+const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// 其余静态资源：每次校验，允许同版本 ETag 304 复用（跨版本由 HTML 注入 `?v=` 破除 CDN 缓存）。
 const CACHE_CONTROL_ASSET: &str = "no-cache, must-revalidate";
 /// 同一路径的正文随客户端是否接受 gzip 而不同，缓存必须按这个头分桶。
 const VARY: &str = "Accept-Encoding";
+/// 磁盘静态文件版本号短缓存：避免每次打开首页都同步查询 50+ 次文件元数据。
+const STAMP_CACHE_TTL: Duration = Duration::from_secs(2);
+const STAMP_CACHE_MAX_ENTRIES: usize = 512;
+/// 单次首页预加载上限：只预加载入口模块直接/间接静态依赖的核心分片。
+const MAX_MODULE_PRELOADS: usize = 8;
+const MODULE_PRELOAD_CACHE_MAX_ENTRIES: usize = 16;
+
+type StampCache = HashMap<PathBuf, (String, Instant)>;
+type PreloadCache = HashMap<String, Vec<String>>;
+
+fn stamp_cache() -> &'static Mutex<StampCache> {
+    static CACHE: OnceLock<Mutex<StampCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn preload_cache() -> &'static Mutex<PreloadCache> {
+    static CACHE: OnceLock<Mutex<PreloadCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// 桌面端内置静态资源提供方（直接读取随程序打包的嵌入资源，免去硬盘第二份副本）。
 pub trait EmbeddedUiAssets: Send + Sync {
@@ -66,11 +91,12 @@ pub async fn serve(request: Request<Body>, ui_dir: PathBuf) -> AxumResponse {
     if is_api_path(&path) {
         return not_found(request).await;
     }
+    let query_v = extract_query_version(request.uri().query());
     let if_none_match = extract_if_none_match(&request);
     let Some(file_path) = resolve_file(&ui_dir, &path) else {
         return not_found(request).await;
     };
-    read_response(&ui_dir, &file_path, if_none_match.as_deref()).await
+    read_response(&ui_dir, &file_path, &path, query_v.as_deref(), if_none_match.as_deref()).await
 }
 
 /// 静态服务入口（桌面端内嵌资源）：与磁盘路径共享一致的缓存、MIME 与桥接注入语义。
@@ -82,24 +108,30 @@ pub async fn serve_embedded(
     if is_api_path(&path) {
         return not_found(request).await;
     }
+    let query_v = extract_query_version(request.uri().query());
     let if_none_match = extract_if_none_match(&request);
     let Some((key, etag)) = resolve_embedded_key(&*assets, &path) else {
         return not_found(request).await;
     };
     let key_path = Path::new(&key);
     let entrypoint = is_entrypoint_file(key_path);
+    let stamp = etag_to_stamp(&etag);
+    let cache_control = cache_control_for(entrypoint, &key, query_v.as_deref(), &stamp);
     if !entrypoint && if_none_match.as_deref().is_some_and(|value| etag_matches(value, &etag)) {
-        return not_modified_response(&etag);
+        return not_modified_response(&etag, cache_control);
     }
     let Some(bytes) = assets.get(&key) else {
         return errors::not_found_response("GET", "static");
     };
-    let html_stamp = etag_to_stamp(&etag);
-    let body = prepare_body(bytes, key_path, &|candidates| {
-        resolve_embedded_stamp(&*assets, &html_stamp, candidates)
+    let preloads = if is_index_html(key_path) {
+        resolve_embedded_preloads(&*assets)
+    } else {
+        Vec::new()
+    };
+    let body = prepare_body(bytes, key_path, &preloads, &|candidates| {
+        resolve_embedded_stamp(&*assets, &stamp, candidates)
     });
     let mime = mime_of(key_path);
-    let cache_control = cache_control_for(entrypoint);
     build_ok_response(body, cache_control, &mime, &etag)
 }
 
@@ -190,6 +222,8 @@ fn resolve_file(ui_dir: &Path, url_path: &str) -> Option<PathBuf> {
 async fn read_response(
     ui_dir: &Path,
     file_path: &Path,
+    url_path: &str,
+    query_v: Option<&str>,
     if_none_match: Option<&str>,
 ) -> AxumResponse {
     let metadata = match tokio::fs::metadata(file_path).await {
@@ -199,8 +233,9 @@ async fn read_response(
     let stamp = version_stamp_of(&metadata);
     let etag = format!("W/\"{stamp}\"");
     let entrypoint = is_entrypoint_file(file_path);
+    let cache_control = cache_control_for(entrypoint, url_path, query_v, &stamp);
     if !entrypoint && if_none_match.is_some_and(|value| etag_matches(value, &etag)) {
-        return not_modified_response(&etag);
+        return not_modified_response(&etag, cache_control);
     }
     let bytes = match tokio::fs::read(file_path).await {
         Ok(bytes) => bytes,
@@ -208,12 +243,42 @@ async fn read_response(
             return errors::not_found_response("GET", "static");
         }
     };
-    let body = prepare_body(bytes, file_path, &|candidates| {
+    let preloads = if is_index_html(file_path) {
+        resolve_disk_preloads(ui_dir)
+    } else {
+        Vec::new()
+    };
+    let body = prepare_body(bytes, file_path, &preloads, &|candidates| {
         resolve_disk_stamp(ui_dir, file_path, &stamp, candidates)
     });
     let mime = mime_of(file_path);
-    let cache_control = cache_control_for(entrypoint);
     build_ok_response(body, cache_control, &mime, &etag)
+}
+
+fn extract_query_version(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("v=") {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_hashed_chunk_path(url_path: &str) -> bool {
+    let normalized = url_path.strip_prefix('/').unwrap_or(url_path);
+    let Some(filename) = normalized.strip_prefix("islands/chunks/") else {
+        return false;
+    };
+    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+        return false;
+    }
+    Path::new(filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "js" | "mjs" | "css"))
 }
 
 fn is_html_file(path: &Path) -> bool {
@@ -230,40 +295,50 @@ fn is_entrypoint_file(path: &Path) -> bool {
             .is_some_and(|name| name == "sw.js")
 }
 
-fn cache_control_for(entrypoint: bool) -> &'static str {
+fn cache_control_for(
+    entrypoint: bool,
+    url_path: &str,
+    query_v: Option<&str>,
+    stamp: &str,
+) -> &'static str {
     if entrypoint {
         CACHE_CONTROL_ENTRYPOINT
+    } else if is_hashed_chunk_path(url_path) || query_v.is_some_and(|v| v == stamp) {
+        CACHE_CONTROL_IMMUTABLE
     } else {
         CACHE_CONTROL_ASSET
     }
 }
 
+fn is_index_html(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "index.html")
+}
+
 fn prepare_body(
     bytes: Vec<u8>,
     path: &Path,
+    preloads: &[String],
     resolve_stamp: &dyn Fn(&[&str]) -> String,
 ) -> Vec<u8> {
     if !is_html_file(path) {
         return bytes;
     }
-    // 必须先重写 HTML 自带的静态资源引用，再注入 web_shim（桥接脚本内含字符串模板，不能被 HTML 解析器误扫）
+    // 必须先重写 HTML 自带的静态资源引用，再注入 web_shim 与 modulepreload（避免扫描到脚本模板）。
     let rewritten = rewrite_html_assets(&bytes, resolve_stamp);
-    let is_index = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "index.html");
-    if is_index {
-        inject_web_shim(&rewritten)
+    if is_index_html(path) {
+        inject_index_head(&rewritten, preloads)
     } else {
         rewritten
     }
 }
 
-fn not_modified_response(etag: &str) -> AxumResponse {
+fn not_modified_response(etag: &str, cache_control: &str) -> AxumResponse {
     Response::builder()
         .status(StatusCode::NOT_MODIFIED)
         .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, CACHE_CONTROL_ASSET)
+        .header(header::CACHE_CONTROL, cache_control)
         .header(header::VARY, VARY)
         .body(Body::empty())
         .unwrap_or_else(|_| errors::not_found_response("GET", "static"))
@@ -326,6 +401,29 @@ fn etag_to_stamp(etag: &str) -> String {
     }
 }
 
+fn cached_disk_stamp(asset_path: &Path) -> Option<String> {
+    let now = Instant::now();
+    if let Ok(cache) = stamp_cache().lock() {
+        if let Some((stamp, fetched_at)) = cache.get(asset_path) {
+            if now.duration_since(*fetched_at) < STAMP_CACHE_TTL {
+                return Some(stamp.clone());
+            }
+        }
+    }
+    let metadata = std::fs::metadata(asset_path).ok()?;
+    let stamp = version_stamp_of(&metadata);
+    if let Ok(mut cache) = stamp_cache().lock() {
+        if cache.len() >= STAMP_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (_, ts)| now.duration_since(*ts) < STAMP_CACHE_TTL);
+            if cache.len() >= STAMP_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(asset_path.to_path_buf(), (stamp.clone(), now));
+    }
+    Some(stamp)
+}
+
 fn resolve_disk_stamp(
     ui_dir: &Path,
     html_path: &Path,
@@ -340,12 +438,147 @@ fn resolve_disk_stamp(
             resolve_file(ui_dir, candidate)
         };
         if let Some(asset_path) = resolved {
-            if let Ok(metadata) = std::fs::metadata(&asset_path) {
-                return version_stamp_of(&metadata);
+            if let Some(stamp) = cached_disk_stamp(&asset_path) {
+                return stamp;
             }
         }
     }
     fallback.to_string()
+}
+
+fn is_safe_chunk_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "js" | "mjs"))
+}
+
+/// 从 ESM 产物中提取静态 `./chunks/<name>.js` 导入（忽略 `import("...")` 动态按需导入）。
+fn extract_static_chunk_imports(js: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(js) else {
+        return Vec::new();
+    };
+    let bytes = text.as_bytes();
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0;
+
+    while i < bytes.len() && result.len() < MAX_MODULE_PRELOADS {
+        let keyword_len = if bytes[i..].starts_with(b"from") {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'$');
+            if prev_ok { 4 } else { 0 }
+        } else if bytes[i..].starts_with(b"import") {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'$');
+            if prev_ok { 6 } else { 0 }
+        } else {
+            0
+        };
+        if keyword_len > 0 {
+            let mut pos = i + keyword_len;
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+            }
+            if pos < bytes.len() && matches!(bytes[pos], b'"' | b'\'') {
+                let quote = bytes[pos];
+                pos += 1;
+                let prefix = b"./chunks/";
+                if bytes[pos..].starts_with(prefix) {
+                    let name_start = pos + prefix.len();
+                    let mut name_end = name_start;
+                    while name_end < bytes.len() && bytes[name_end] != quote {
+                        name_end += 1;
+                    }
+                    if name_end < bytes.len() && bytes[name_end] == quote {
+                        let name = &text[name_start..name_end];
+                        if is_safe_chunk_filename(name) && seen.insert(name.to_string()) {
+                            result.push(format!("islands/chunks/{name}"));
+                        }
+                        i = name_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    result
+}
+
+fn collect_preloads_with_cache(
+    cache_key: String,
+    read_file: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Vec<String> {
+    if let Ok(cache) = preload_cache().lock() {
+        if let Some(cached) = cache.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut ordered = Vec::new();
+    let mut frontier = vec![("islands/ui.js".to_string(), 0_u8)];
+
+    while let Some((rel_path, depth)) = frontier.pop() {
+        if depth >= 2 || ordered.len() >= MAX_MODULE_PRELOADS {
+            continue;
+        }
+        let Some(bytes) = read_file(&rel_path) else {
+            continue;
+        };
+        let imports = extract_static_chunk_imports(&bytes);
+        for target in imports {
+            if ordered.len() >= MAX_MODULE_PRELOADS {
+                break;
+            }
+            if visited.insert(target.clone()) {
+                ordered.push(target.clone());
+                frontier.push((target, depth + 1));
+            }
+        }
+    }
+
+    if let Ok(mut cache) = preload_cache().lock() {
+        if cache.len() >= MODULE_PRELOAD_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(cache_key, ordered.clone());
+    }
+    ordered
+}
+
+fn resolve_disk_preloads(ui_dir: &Path) -> Vec<String> {
+    let ui_js = ui_dir.join("islands").join("ui.js");
+    let Some(stamp) = cached_disk_stamp(&ui_js) else {
+        return Vec::new();
+    };
+    let key = format!("disk:{}:{stamp}", ui_dir.display());
+    collect_preloads_with_cache(key, &|rel_path| {
+        let full = resolve_file(ui_dir, rel_path)?;
+        std::fs::read(full).ok()
+    })
+}
+
+fn resolve_embedded_preloads(assets: &dyn EmbeddedUiAssets) -> Vec<String> {
+    let Some(etag) = assets.etag("/islands/ui.js") else {
+        return Vec::new();
+    };
+    let key = format!("embedded:{etag}");
+    collect_preloads_with_cache(key, &|rel_path| {
+        let normalized = format!("/{}", rel_path.trim_start_matches('/'));
+        assets.get(&normalized)
+    })
 }
 
 fn resolve_embedded_stamp(
@@ -655,18 +888,20 @@ fn etag_matches(header: &str, etag: &str) -> bool {
     })
 }
 
-/// 把网页端桥接注入 index.html：`<head>` 开标签后插一段内联脚本，
-/// 使 `window.workbuddyDesktop` 在所有界面脚本之前就绪
-/// （与桌面壳 bridge.rs 的「页面脚本执行前注入」同一时序保证）。
-fn inject_web_shim(html: &[u8]) -> Vec<u8> {
+/// 把网页端桥接与入口核心分片预加载注入 index.html：`<head>` 开标签后先贴桥接脚本
+/// 再挂相对路径 `modulepreload`（兼容桌面壳、本机直连与反向代理子路径）。
+fn inject_index_head(html: &[u8], preloads: &[String]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(html) else {
         return html.to_vec();
     };
-    let shim = format!("<script>{}</script>", crate::web_shim::shim_js());
-    match text.replacen("<head>", &format!("<head>{shim}"), 1) {
+    let mut head_injection = format!("<script>{}</script>", crate::web_shim::shim_js());
+    for href in preloads {
+        head_injection.push_str(&format!("<link rel=\"modulepreload\" href=\"{href}\">"));
+    }
+    match text.replacen("<head>", &format!("<head>{head_injection}"), 1) {
         replaced if replaced != text => replaced.into_bytes(),
         // 没有 <head>（结构被改坏）也别让面板整页失效：追加到末尾兜底
-        _ => format!("{text}<script>{}</script>", crate::web_shim::shim_js()).into_bytes(),
+        _ => format!("{text}{head_injection}").into_bytes(),
     }
 }
 
@@ -782,6 +1017,12 @@ mod tests {
         }
 
         // 入口 HTML 与 sw.js：no-store 且忽略 If-None-Match（绝不回 304）
+        write_fixture(
+            &dir,
+            "islands/ui.js",
+            "import{a as b}from\"./chunks/vendor-react-ABC123.js\";const lazy=()=>import(\"./chunks/lazy-page-ZZZ.js\");void b;void lazy;",
+        );
+        write_fixture(&dir, "islands/chunks/vendor-react-ABC123.js", "export const a=1;");
         let html_meta = std::fs::metadata(dir.join("index.html")).unwrap();
         let html_etag = format!("W/\"{}\"", version_stamp_of(&html_meta));
         let req = Request::builder()
@@ -794,6 +1035,8 @@ mod tests {
         assert_eq!(resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
         let html = read_text(resp).await;
         assert!(html.contains("workbuddyDesktop"));
+        assert!(html.contains("<link rel=\"modulepreload\" href=\"islands/chunks/vendor-react-ABC123.js\">"));
+        assert!(!html.contains("lazy-page-ZZZ.js"));
         assert!(html.contains("href=\"manifest.webmanifest?v="));
         assert!(html.contains("href=\"css/tokens.css?v="));
         assert!(html.contains("src=\"islands/ui.js?v="));
@@ -820,17 +1063,46 @@ mod tests {
         assert_eq!(sw_resp.status(), StatusCode::OK);
         assert_eq!(sw_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
 
-        // 带 ?v= 的静态子资源保留 ETag/304 复用
+        // 带不匹配 ?v= 的静态子资源保留 no-cache + ETag/304 复用
         let js_resp = serve(Request::builder().uri("/islands/ui.js?v=1").body(Body::empty()).unwrap(), dir.clone()).await;
         assert_eq!(js_resp.status(), StatusCode::OK);
         assert_eq!(js_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ASSET);
         let js_etag = js_resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        let js_stamp = etag_to_stamp(&js_etag);
         let js_304 = serve(
-            Request::builder().uri("/islands/ui.js?v=1").header(header::IF_NONE_MATCH, js_etag).body(Body::empty()).unwrap(),
-            dir,
+            Request::builder().uri("/islands/ui.js?v=1").header(header::IF_NONE_MATCH, js_etag.clone()).body(Body::empty()).unwrap(),
+            dir.clone(),
         ).await;
         assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(js_304.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ASSET);
+
+        // ?v= 匹配当前文件指纹时返回长期强缓存
+        let js_immutable = serve(
+            Request::builder().uri(format!("/islands/ui.js?v={js_stamp}")).body(Body::empty()).unwrap(),
+            dir.clone(),
+        ).await;
+        assert_eq!(js_immutable.status(), StatusCode::OK);
+        assert_eq!(js_immutable.headers()[header::CACHE_CONTROL], CACHE_CONTROL_IMMUTABLE);
+
+        // 内容哈希分片目录默认长期强缓存
+        write_fixture(&dir, "islands/chunks/vendor-react-ABC123.js", "/* chunk */");
+        let chunk_resp = serve(
+            Request::builder().uri("/islands/chunks/vendor-react-ABC123.js").body(Body::empty()).unwrap(),
+            dir.clone(),
+        ).await;
+        assert_eq!(chunk_resp.status(), StatusCode::OK);
+        assert_eq!(chunk_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_IMMUTABLE);
+        let chunk_etag = chunk_resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        let chunk_304 = serve(
+            Request::builder()
+                .uri("/islands/chunks/vendor-react-ABC123.js")
+                .header(header::IF_NONE_MATCH, chunk_etag)
+                .body(Body::empty())
+                .unwrap(),
+            dir,
+        ).await;
+        assert_eq!(chunk_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(chunk_304.headers()[header::CACHE_CONTROL], CACHE_CONTROL_IMMUTABLE);
     }
 
     #[tokio::test]
@@ -841,6 +1113,7 @@ mod tests {
             ("W/\"3.5.0-test-html\"", b"<html><head><script src=\"islands/ui.js\"></script></head></html>".as_slice()),
         );
         map.insert("/islands/ui.js", ("W/\"3.5.0-test-js99\"", b"console.log(1)".as_slice()));
+        map.insert("/islands/chunks/report-page-XYZ.js", ("W/\"3.5.0-test-chunk\"", b"export default 1".as_slice()));
         map.insert("/sw.js", ("W/\"3.5.0-test-sw\"", b"self.skipWaiting()".as_slice()));
         let assets: Arc<dyn EmbeddedUiAssets> = Arc::new(MockEmbeddedAssets(map));
 
@@ -855,8 +1128,16 @@ mod tests {
 
         let js_304 = serve_embedded(
             Request::builder().uri("/islands/ui.js?v=3.5.0-test-js99").header(header::IF_NONE_MATCH, "W/\"3.5.0-test-js99\"").body(Body::empty()).unwrap(),
-            assets,
+            assets.clone(),
         ).await;
         assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(js_304.headers()[header::CACHE_CONTROL], CACHE_CONTROL_IMMUTABLE);
+
+        let chunk_resp = serve_embedded(
+            Request::builder().uri("/islands/chunks/report-page-XYZ.js").body(Body::empty()).unwrap(),
+            assets,
+        ).await;
+        assert_eq!(chunk_resp.status(), StatusCode::OK);
+        assert_eq!(chunk_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_IMMUTABLE);
     }
 }
